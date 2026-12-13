@@ -1,0 +1,349 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 39d5660..7167b99 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -684,6 +684,49 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++// A write into a weight that is already tiled (llama.cpp's MoE cache uploads experts into its bank after the
++// first graph tiled it): re-tile the whole slices (experts) it touches. A write that covers part of a slice
++// (the direct-I/O reader's chunks) is merged with the slice's current contents first. Writers can be the
++// cache's reader threads, so the read-modify-write is serialized.
++static std::mutex htp_tiled_write_mutex;
++
++static void htp_write_tiled(ggml_tensor * root, const void * data, size_t offset, size_t size) {
++    std::lock_guard<std::mutex> lock(htp_tiled_write_mutex);
++    const size_t slice = (size_t) root->ne[1] * ggml_row_size(root->type, root->ne[0]);
++    size_t beg = offset / slice * slice;
++    size_t end = std::min((offset + size + slice - 1) / slice * slice, ggml_nbytes(root));
++    if (!htp_repack_tiled_range_ok(root->type)) {
++        beg = 0;
++        end = ggml_nbytes(root);
++    }
++    if (beg == offset && end == offset + size) {
++        if (beg == 0 && end == ggml_nbytes(root)) {
++            htp_repack_tensor_tiled(root, data, size);
++        } else {
++            htp_repack_tensor_tiled_range(root, data, offset, size);
++        }
++        return;
++    }
++    std::vector<uint8_t> raw(end - beg);
++    htp_unpack_tensor_tiled(raw.data(), root, beg, raw.size());
++    memcpy(raw.data() + (offset - beg), data, size);
++    if (beg == 0 && end == ggml_nbytes(root)) {
++        htp_repack_tensor_tiled(root, raw.data(), raw.size());
++    } else {
++        htp_repack_tensor_tiled_range(root, raw.data(), beg, raw.size());
++    }
++}
++
++// the tiled root of t and t's offset in its raw layout, if t is a tiled weight or a view of one
++static ggml_tensor * htp_tiled_root(const ggml_tensor * t, size_t * raw_offs) {
++    const ggml_tensor * root = htp_tensor_root(t);
++    if (root == nullptr || !(ggml_hexagon_tensor_get_flags(root) & HTP_TENSOR_TILED)) {
++        return nullptr;
++    }
++    *raw_offs = (size_t) ((const char *) t->data - (const char *) root->data);
++    return (ggml_tensor *) root;
++}
++
+ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+                                                    ggml_tensor *         tensor,
+                                                    const void *          data,
+@@ -701,6 +744,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+     HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+         sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
+ 
++    size_t raw_offs = 0;
++    if (ggml_tensor * root = htp_tiled_root(tensor, &raw_offs)) {
++        htp_write_tiled(root, data, raw_offs + offset, size);
++        return;
++    }
++
+     if (htp_tensor_is_stored_f16(tensor)) {
+         htp_pack_tensor_lowered_f16(tensor, data, offset, size);
+         return;
+@@ -721,8 +770,9 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+             sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
+ 
+-    if (flags & HTP_TENSOR_TILED) {
+-        htp_unpack_tensor_tiled(data, tensor, offset, size);
++    size_t raw_offs = 0;
++    if (const ggml_tensor * root = ((flags & HTP_TENSOR_TILED) && !tensor->view_src) ? tensor : htp_tiled_root(tensor, &raw_offs)) {
++        htp_unpack_tensor_tiled(data, root, raw_offs + offset, size);
+         return;
+     }
+     if (htp_tensor_is_stored_f16(tensor)) {
+@@ -2664,6 +2714,18 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+ }
+ 
+ static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
++    // a leading view of a weight (the MoE cache bank) is tiled through its root and carries its flag
++    if (tensor->view_src) {
++        ggml_tensor * root = (ggml_tensor *) htp_tile_root(tensor);
++        if (root == nullptr) {
++            return;
++        }
++        ggml_hexagon_tensor_repack(root, sess);
++        if (ggml_hexagon_tensor_is_tiled(root)) {
++            ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
++        }
++        return;
++    }
+     if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
+         return;
+     }
+@@ -3042,6 +3104,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+         return false;
+     }
+ 
++    // tiled weights (and views of them, e.g. the MoE cache bank) do not copy as raw bytes: get/set instead
++    size_t raw_offs = 0;
++    if (htp_tiled_root(src, &raw_offs) != nullptr || htp_tiled_root(dst, &raw_offs) != nullptr) {
++        return false;
++    }
++
+     dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
+ 
+     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index 7c48233..367ee59 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -61,10 +61,6 @@ static inline bool ggml_hexagon_tensor_is_fuseable(const struct ggml_tensor * t)
+     return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_FUSEABLE) != 0;
+ }
+ 
+-static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
+-    return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) != 0;
+-}
+-
+ static inline const struct ggml_tensor * htp_tensor_root(const struct ggml_tensor * t) {
+     while (t && t->view_src) {
+         t = t->view_src;
+@@ -72,6 +68,33 @@ static inline const struct ggml_tensor * htp_tensor_root(const struct ggml_tenso
+     return t;
+ }
+ 
++// llama.cpp's MoE cache (src/llama-moe-cache.cpp) keeps experts in a bank in a weights buffer and hands the
++// matmul a view of its leading slots: same rows and expert stride, offset 0. Such a view is tiled with its
++// root, so the expert matmul (which needs tiled weights) runs on the bank. Other views: NULL.
++static inline const struct ggml_tensor * htp_tile_root(const struct ggml_tensor * t) {
++    if (!t->view_src) {
++        return t;
++    }
++    const struct ggml_tensor * r = t->view_src;
++    if (r->view_src || t->view_offs != 0 || r->type != t->type ||
++        r->ne[0] != t->ne[0] || r->ne[1] != t->ne[1] || t->ne[2] > r->ne[2] || r->ne[3] != 1 || t->ne[3] != 1 ||
++        r->nb[1] != t->nb[1] || r->nb[2] != t->nb[2]) {
++        return NULL;
++    }
++    if (!r->buffer || ggml_backend_buffer_get_usage(r->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        return NULL;
++    }
++    return r;
++}
++
++static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
++    if (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) {
++        return true;
++    }
++    const struct ggml_tensor * r = t->view_src ? htp_tile_root(t) : NULL;
++    return r != NULL && (ggml_hexagon_tensor_get_flags(r) & HTP_TENSOR_TILED) != 0;
++}
++
+ static inline void ggml_hexagon_tensor_clear_lowered(struct ggml_tensor * t) {
+     for (; t != nullptr; t = t->view_src) {
+         ggml_hexagon_tensor_clear_flags(t, HTP_TENSOR_LOWERED_F16);
+@@ -122,6 +145,12 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
+     if (opt_rt_repack == 0) {
+         return false;
+     }
++    if (t->view_src) {
++        t = htp_tile_root(t);
++        if (t == NULL) {
++            return false;
++        }
++    }
+     if (!ggml_op_is_empty(t->op)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
+index 5e1bd57..768cc7d 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.cpp
++++ b/ggml/src/ggml-hexagon/htp-repack.cpp
+@@ -755,9 +755,6 @@ static void unpack_f16_tiled_to_float(void * data, const ggml_tensor * t, size_t
+ template <typename BlockT, typename PackKtFn>
+ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size_t offset, size_t size,
+                                         size_t tile_size, PackKtFn && pack_kt) {
+-    GGML_ASSERT(offset == 0);
+-    GGML_UNUSED(size);
+-
+     const BlockT * src_matrix = (const BlockT *) data;
+     const int64_t ne0 = t->ne[0];
+     const int64_t ne1 = t->ne[1];
+@@ -770,8 +767,17 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
+     const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
+     const int64_t sb_per_row = ne0 / QK_K;
+ 
+-    for (int64_t slice_idx = 0; slice_idx < ne2 * ne3; slice_idx++) {
+-        const BlockT * src_slice = src_matrix + slice_idx * (ne1 * sb_per_row);
++    // a range of whole slices (experts): data holds the slices from offset on
++    const size_t slice_size  = (size_t) ne1 * sb_per_row * sizeof(BlockT);
++    GGML_ASSERT(offset % slice_size == 0);
++    const int64_t start_slice = offset / slice_size;
++    int64_t end_slice         = (offset + size + slice_size - 1) / slice_size;
++    if (end_slice > ne2 * ne3) {
++        end_slice = ne2 * ne3;
++    }
++
++    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
++        const BlockT * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * sb_per_row);
+         uint8_t * matrix_dst     = (uint8_t *) t->data + slice_idx * matrix_size;
+         const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
+ 
+@@ -1776,6 +1782,89 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
+     }
+ }
+ 
++void htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    switch (tensor->type) {
++        case GGML_TYPE_Q1_0:
++            repack_q1_0_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q4_0:
++        case GGML_TYPE_IQ4_NL:
++            repack_q4_0_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q4_1:
++            repack_q4_1_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q5_0:
++            repack_q5_0_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q5_1:
++            repack_q5_1_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q8_0:
++            repack_q8_0_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_MXFP4:
++            repack_mxfp4_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_NVFP4:
++            repack_nvfp4_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_F8_E4M3:
++            repack_f8_e4m3_to_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_IQ2_XXS:
++            repack_iq2_xxs_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_IQ4_XS:
++            repack_iq4_xs_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q2_0:
++            repack_q2_0_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q2_K:
++            repack_q2_K_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q3_K:
++            repack_q3_K_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q4_K:
++            repack_q4_K_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q5_K:
++            repack_q5_K_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_Q6_K:
++            repack_q6_K_tiled(tensor, data, offset, size);
++            break;
++        case GGML_TYPE_F16:
++            repack_float_to_f16_tiled<uint16_t>(tensor, data, offset, size,
++                [](uint16_t v) { return v; });
++            break;
++        case GGML_TYPE_F32:
++            repack_float_to_f16_tiled<float>(tensor, data, offset, size,
++                [](float v) { return (uint16_t) GGML_FP32_TO_FP16(v); });
++            break;
++        case GGML_TYPE_BF16:
++            repack_float_to_f16_tiled<ggml_bf16_t>(tensor, data, offset, size,
++                [](ggml_bf16_t v) { return (uint16_t) GGML_FP32_TO_FP16(GGML_BF16_TO_FP32(v)); });
++            break;
++        default:
++            break;
++    }
++}
++
++// types whose repack takes a range of whole slices (see htp_repack_tensor_tiled_range)
++bool htp_repack_tiled_range_ok(enum ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_Q4_0: case GGML_TYPE_IQ4_NL: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
++        case GGML_TYPE_Q8_0: case GGML_TYPE_MXFP4: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
+index 178d89e..7ed6d16 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -70,6 +70,9 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
+ }
+ 
+ void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
++// repack the whole slices (experts) in [offset, offset + size) of the raw layout, data holding just them
++void htp_repack_tensor_tiled_range(struct ggml_tensor * t, const void * data, size_t offset, size_t size);
++bool htp_repack_tiled_range_ok(enum ggml_type type);
+ void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
+ 
+ #endif // HTP_REPACK_H
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..ab809ac 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -712,8 +712,22 @@ struct llama_mmap::impl {
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
++        // Random access: a model larger than the free RAM (a phone streaming MoE experts and lazy tensors
++        // from storage) reads scattered pieces of the file on every token, and readahead turns each into
++        // megabytes, many times what is used (measured on Android: ~10 GB read per token for ~0.5 GB used).
++        // Only the touched pages are read then, and nothing is prefetched as a whole. On by default on
++        // Android, LLAMA_MMAP_RANDOM=0/1 overrides.
++        const bool random_access = [] {
++            const char * env = getenv("LLAMA_MMAP_RANDOM");
++#ifdef __ANDROID__
++            return env == nullptr || atoi(env) != 0;
++#else
++            return env != nullptr && atoi(env) != 0;
++#endif
++        }();
++        if (random_access) { prefetch = 0; }
+ #ifdef __linux__
+-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
++        if (!random_access && posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+                     strerror(errno));
+         }
+@@ -746,6 +760,9 @@ struct llama_mmap::impl {
+         for (const auto & range : lazy_ranges) {
+             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+         }
++        if (random_access && !numa) {
++            advise(0, file->size(), POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
++        }
+         if (numa) {
+             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
+                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",

@@ -7,8 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: llama.cpp branch, tag or commit
-        default: master
+        description: llama.cpp branch, tag or commit (the patches in patches/ are made against 261cd49c)
+        default: 261cd49cda06bcecb74380acc9c6565a22fd0a79
+      release:
+        description: the release to publish to
+        default: streaming
       toolchain:
         description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it)
         default: v0.8
@@ -40,6 +43,21 @@ jobs:
           ref: ${{ inputs.llama_ref }}
           path: llama.cpp
 
+      # This branch's changes to llama.cpp: the patches in patches/, applied in order.
+      - uses: actions/checkout@v7
+        with:
+          path: self
+
+      - name: Apply the patches
+        working-directory: llama.cpp
+        run: |
+          for p in ../self/patches/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          git diff --stat
+
       - name: Pull the toolchain
         run: docker pull --platform linux/amd64 "$IMAGE"
 
@@ -70,6 +88,7 @@ jobs:
         run: |
           rm -rf pkg/llama.cpp/include pkg/llama.cpp/lib/cmake pkg/llama.cpp/lib/pkgconfig pkg/llama.cpp/lib/*.a
           git rev-parse HEAD > pkg/llama.cpp/LLAMA_COMMIT
+          ls ../self/patches/*.patch 2>/dev/null | xargs -r -n1 basename > pkg/llama.cpp/PATCHES
           echo "$IMAGE" > pkg/llama.cpp/TOOLCHAIN
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           ls pkg/llama.cpp/bin pkg/llama.cpp/lib
@@ -77,12 +96,13 @@ jobs:
           cd .. && sha256sum llama.cpp-snapdragon-android.tar.xz > sha256sums.txt && cat sha256sums.txt
           ls -lh llama.cpp-snapdragon-android.tar.xz
 
-      - name: Publish the latest release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ inputs.release }}
         run: |
-          notes="llama.cpp ggml-org/llama.cpp@${{ steps.pkg.outputs.commit }}, built in $IMAGE by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest build" --notes "$notes"
-          gh release upload latest llama.cpp-snapdragon-android.tar.xz sha256sums.txt --clobber
-          gh release edit latest --notes "$notes"
+          notes="llama.cpp ggml-org/llama.cpp@${{ steps.pkg.outputs.commit }} with this branch's patches/ ($(cat llama.cpp/pkg/llama.cpp/PATCHES | tr '\n' ' ')), built in $IMAGE by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --prerelease --target "${{ github.sha }}" --title "Streaming build ($RELEASE)" --notes "$notes"
+          gh release upload "$RELEASE" llama.cpp-snapdragon-android.tar.xz sha256sums.txt --clobber
+          gh release edit "$RELEASE" --notes "$notes"
