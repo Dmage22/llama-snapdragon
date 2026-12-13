@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660..7167b99 100644
+index 39d5660..1f82e40 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -684,6 +684,49 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
@@ -96,7 +96,28 @@ index 39d5660..7167b99 100644
      if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
          return;
      }
-@@ -3042,6 +3104,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -2821,12 +2883,19 @@ struct ggml_hexagon_mem_ranges {
+ 
+ static ggml_hexagon_mem_range ggml_hexagon_mem_range_from_tensor(const ggml_tensor * tensor, ggml_hexagon_mem_range_type pt) {
+     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
++    // a leading view of a tiled weight (the MoE cache bank) spans its root's tiled size, not its raw one
++    const ggml_tensor * sized = tensor;
++    if (tensor->view_src) {
++        if (const ggml_tensor * root = htp_tile_root(tensor)) {
++            sized = root;
++        }
++    }
+     ggml_hexagon_mem_range mr;
+     if (tensor->buffer) {
+         mr = {
+             /*.pb =*/ (uint64_t) tensor->buffer,
+             /*.p0 =*/ (uint64_t) tensor->data,
+-            /*.p1 =*/ (uint64_t) tensor->data + ggml_backend_buft_get_alloc_size(tensor->buffer->buft, tensor),
++            /*.p1 =*/ (uint64_t) tensor->data + ggml_backend_buft_get_alloc_size(tensor->buffer->buft, sized),
+             /*.pt =*/ pt,
+         };
+     } else {
+@@ -3042,6 +3111,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -171,6 +192,21 @@ index 7c48233..367ee59 100644
      if (!ggml_op_is_empty(t->op)) {
          return false;
      }
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index d0ea0dc..a5feb46 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -1318,7 +1318,9 @@ static bool htp_matmul_check_types(
+             case GGML_TYPE_Q6_K:
+             case GGML_TYPE_Q3_K:
+             case GGML_TYPE_Q2_K:
+-                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
++                // a leading view of a weight (llama.cpp's MoE cache bank) is tiled with its root, see htp_tile_root
++                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) ||
++                    (ggml_is_view(src0) && htp_tile_root(src0) == NULL)) {
+                     return false;
+                 }
+                 if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
 index 5e1bd57..768cc7d 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp

@@ -7,7 +7,7 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
   experts streamed from storage into a cache on the Hexagon NPU.
   - Hexagon: llama.cpp's MoE cache (`--moe-cache-mib`) hands the expert matmul a view of its bank,
     which the backend refused to tile, and the NPU has no kernel for untiled expert matmuls, so the
-    cache switched itself off. A leading view of a weight now tiles with its root; writes into a tiled
+    cache switched itself off. A leading view of a weight now tiles with its root and passes the matmul type gate (which refused all quantized views), its memory range spans the root's tiled size; writes into a tiled
     weight re-tile the expert slices they touch (partial writes merged), reads and device copies of
     tiled views go through the root. The K-quant/IQ4_XS repack takes slice ranges.
   - mmap: on Android the model files are mapped for random access (no `FADV_SEQUENTIAL`, no
