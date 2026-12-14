@@ -10,8 +10,8 @@ on:
         description: llama.cpp branch, tag or commit (the patches in patches/ are made against 261cd49c)
         default: 261cd49cda06bcecb74380acc9c6565a22fd0a79
       release:
-        description: the release to publish to
-        default: streaming
+        description: the pre-release to publish to; its tag is moved to the commit built, so it must not be a branch's name
+        default: streaming-build
       toolchain:
         description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it)
         default: v0.8
@@ -102,7 +102,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE: ${{ inputs.release }}
         run: |
+          # a tag with a branch's name makes the name ambiguous: git resolves it to the tag, which a
+          # release sets once and never moves (the old `streaming` release stayed at its first commit)
+          if gh api "repos/$GH_REPO/branches/$RELEASE" >/dev/null 2>&1; then
+            echo "the release $RELEASE would have a branch's name, pick another" >&2
+            exit 1
+          fi
           notes="llama.cpp ggml-org/llama.cpp@${{ steps.pkg.outputs.commit }} with this branch's patches/ ($(cat llama.cpp/pkg/llama.cpp/PATCHES | tr '\n' ' ')), built in $IMAGE by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --prerelease --target "${{ github.sha }}" --title "Streaming build ($RELEASE)" --notes "$notes"
+          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --prerelease --target "$GITHUB_SHA" --title "Streaming build ($RELEASE)" --notes "$notes"
+          # the tag follows the commit built, so that the release's source archives are the tree of its binary
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$RELEASE" -f sha="$GITHUB_SHA" -F force=true >/dev/null
           gh release upload "$RELEASE" llama.cpp-snapdragon-android.tar.xz sha256sums.txt --clobber
           gh release edit "$RELEASE" --notes "$notes"

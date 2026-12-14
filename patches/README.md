@@ -1,7 +1,9 @@
 # Patches (branch `streaming`)
 
 Applied in order to llama.cpp `261cd49c` by the build workflow; the result is published as the
-`streaming` pre-release (the `latest` release stays plain upstream).
+`streaming-build` pre-release, whose tag is moved to the commit each run builds (the `latest` release
+stays plain upstream). The earlier `streaming` pre-release had the branch's name, and its tag never
+moved from the branch's first commit: `git checkout streaming` took the tag. Tests: `tests/`.
 
 - `0001-npu-moe-cache-and-random-mmap.patch`: run a MoE model larger than the phone's RAM with its
   experts streamed from storage into a cache on the Hexagon NPU.
