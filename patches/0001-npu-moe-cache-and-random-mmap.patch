@@ -508,7 +508,7 @@ index 5f158b6..a8b5247 100644
                      strerror(errno));
          }
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..f478c1c 100644
+index 9899c77..e591fb9 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -9,6 +9,7 @@
@@ -933,7 +933,7 @@ index 9899c77..f478c1c 100644
      // the ranges outside of the mappings with direct I/O are uploaded from their source
      void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
          const auto it = stages.find(backend);
-@@ -706,6 +1062,9 @@ struct moe_cache_reader {
+@@ -706,15 +1062,28 @@ struct moe_cache_reader {
          // the workers are idle between uploads
          pieces.clear();
          for (const range & r : ranges) {
@@ -943,7 +943,27 @@ index 9899c77..f478c1c 100644
              const file * f = find(r.src, r.size);
              if (f == nullptr) {
                  ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
-@@ -759,13 +1118,18 @@ struct moe_cache_reader {
+                 continue;
+             }
++            // a destination the backend stores tiled slice by slice (Hexagon) re-tiles each slice a piece touches, and a
++            // piece that ends inside a slice makes it merge the slice with what it holds (an unpack and repack that is
++            // not exact for every type): the pieces end at slice boundaries then
++            const size_t unit = st.tiled_slice_size != nullptr && st.tiled_slice_size(r.dst) > 0 ? r.dst->nb[2] : 0;
+             for (size_t done = 0; done < r.size; ) {
+                 const size_t offs   = (r.src - f->addr) + done;
+                 const size_t skew   = offs & (f->align - 1);
+-                const size_t n      = std::min(r.size - done, slot_size - skew);
++                size_t n            = std::min(r.size - done, slot_size - skew);
++                if (unit > 0 && unit <= slot_size - skew) {
++                    const size_t end = (r.offs + done + n) / unit * unit;
++                    if (end > r.offs + done) {
++                        n = end - (r.offs + done);
++                    }
++                }
+                 const size_t n_read = GGML_PAD(skew + n, f->align);
+                 const size_t start  = offs - skew;
+                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+@@ -759,13 +1128,18 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
@@ -964,7 +984,7 @@ index 9899c77..f478c1c 100644
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1469,6 +1833,22 @@ struct llama_moe_cache::impl {
+@@ -1469,6 +1843,22 @@ struct llama_moe_cache::impl {
                      if (reader->stages.empty()) {
                          reader.reset();
                      }

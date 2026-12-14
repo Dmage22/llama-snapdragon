@@ -12,7 +12,9 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     tiled views go through the root. The K-quant/IQ4_XS repack takes slice ranges, and the runtime repack of a 3D weight goes slice by slice
     (one expert of scratch instead of a copy of the whole bank).
   - MoE cache reader: on Android the direct-I/O reads are staged in a plain CPU buffer; O_DIRECT into the
-    NPU's FastRPC dma-buf host buffer fails on every read.
+    NPU's FastRPC dma-buf host buffer fails on every read. Its 2 MiB pieces end at expert boundaries when
+    the destination is tiled: a piece ending inside an expert made the backend merge that expert through an
+    unpack and repack, which isn't exact for IQ4_XS (fp16 sub-block scales) or the K-quants.
   - mmap: on Android the model files are mapped for random access (no `FADV_SEQUENTIAL`, no
     whole-file `WILLNEED`): readahead read ~10 GB per token for ~0.5 GB used. Only the lazy tensors
     (the n-gram table's row lookups) get `MADV_RANDOM`; experts keep normal readahead, since prompt
