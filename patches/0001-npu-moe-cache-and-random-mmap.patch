@@ -768,7 +768,7 @@ index 0000000..ed8943f
 +}
 +#endif
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..9759209 100644
+index 9899c77..ff0390b 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -4,11 +4,13 @@
@@ -823,7 +823,7 @@ index 9899c77..9759209 100644
      };
  
      struct slot {
-@@ -499,11 +507,38 @@ struct moe_cache_reader {
+@@ -499,12 +507,39 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -839,8 +839,8 @@ index 9899c77..9759209 100644
          size_t next = 0; // slot of the next piece
 +        tiled_slice_size_t tiled_slice_size = nullptr;
 +        set_pretiled_t     set_pretiled     = nullptr;
-+    };
-+
+     };
+ 
 +    // LLAMA_MOE_CACHE_TILES: the experts already in the backend's tiled layout, in a side file written once
 +    // (LLAMA_MOE_CACHE_TILES_BUILD=1), so that an upload is a read and a copy instead of a read and a repack on
 +    // the CPU. Its format: llama-moe-cache-io.h (llama_moe_tiles_header).
@@ -850,7 +850,7 @@ index 9899c77..9759209 100644
 +        size_t tiled;  // bytes of a tiled slice
 +        size_t stride; // between the slices in the file
 +        size_t offs;   // of slice 0 in the file
-     };
++    };
 +    pretile_t         pretile         = nullptr;
 +    pretile_version_t pretile_version = nullptr;
 +    std::vector<tile_entry> tiles;
@@ -859,9 +859,10 @@ index 9899c77..9759209 100644
 +#endif
 +    size_t tiles_align = 4096;
 +    static constexpr uint64_t tiles_keep_free = 2ull*1024*1024*1024; // left free by a build, for everything else
- 
++
      std::vector<file> files;
      std::unordered_map<ggml_backend_t, stage> stages;
+     bool   ok    = true; // false after a failed read, then the uploads read through mmap
 @@ -521,7 +556,8 @@ struct moe_cache_reader {
      size_t n_taken = 0;
      bool   stop    = false;
@@ -967,7 +968,7 @@ index 9899c77..9759209 100644
  #endif
      }
  
-@@ -692,6 +772,296 @@ struct moe_cache_reader {
+@@ -692,6 +772,316 @@ struct moe_cache_reader {
          }
      }
  
@@ -1188,6 +1189,13 @@ index 9899c77..9759209 100644
 +        std::atomic<size_t> next{0};
 +        std::atomic<size_t> done{0};
 +        std::atomic<bool>   failed{false};
++        // what failed first: an errno (errno is per thread, the workers' would be lost), -1 for a tiling of another size
++        std::atomic<int>    error{0};
++        auto fail = [&](int e) {
++            int none = 0;
++            error.compare_exchange_strong(none, e != 0 ? e : EIO);
++            failed = true;
++        };
 +        std::mutex log_mutex;
 +        int last_pct = -1;
 +        auto work = [&]() {
@@ -1198,7 +1206,7 @@ index 9899c77..9759209 100644
 +            auto rawbuf  = alloc(raw_max + 2*align_max);
 +            auto tilebuf = alloc(stride_max);
 +            if (!rawbuf || !tilebuf) {
-+                failed = true;
++                fail(ENOMEM);
 +                return;
 +            }
 +            for (size_t j; !failed && (j = next++) < n_jobs; ) {
@@ -1210,14 +1218,19 @@ index 9899c77..9759209 100644
 +                const size_t n_read = GGML_PAD(skew + raw, f->align);
 +                const size_t start  = at - skew;
 +                const piece rp = { f->fd, start, n_read, std::min(n_read, f->size - start), f->align, rawbuf.get(), nullptr, 0, nullptr, skew, raw };
++                errno = 0;
 +                if (!read_piece(rp)) {
-+                    failed = true;
++                    fail(errno);
 +                    break;
 +                }
 +                memset(tilebuf.get() + tiled, 0, stride - tiled);
-+                if (pretile(w->type, w->ne[0], w->ne[1], rawbuf.get() + skew, tilebuf.get()) != tiled ||
-+                    !pwrite_all(out, tilebuf.get(), stride, offs + e*stride)) {
-+                    failed = true;
++                if (pretile(w->type, w->ne[0], w->ne[1], rawbuf.get() + skew, tilebuf.get()) != tiled) {
++                    fail(-1);
++                    break;
++                }
++                errno = 0;
++                if (!pwrite_all(out, tilebuf.get(), stride, offs + e*stride)) {
++                    fail(errno);
 +                    break;
 +                }
 +                const size_t n_done = ++done;
@@ -1240,18 +1253,26 @@ index 9899c77..9759209 100644
 +        }
 +        if (!failed) {
 +            auto hb = alloc(header.size());
-+            failed = !hb;
-+            if (hb) {
++            if (!hb) {
++                fail(ENOMEM);
++            } else {
 +                memcpy(hb.get(), header.data(), header.size());
-+                failed = !pwrite_all(out, hb.get(), header.size(), 0);
++                errno = 0;
++                if (!pwrite_all(out, hb.get(), header.size(), 0)) {
++                    fail(errno);
++                }
 +            }
 +        }
 +        if (!failed && fsync(out) != 0) {
-+            failed = true;
++            fail(errno);
 +        }
 +        // renamed or removed while the lock is held, so that no other build's file is touched
-+        if (failed || rename(tmp.c_str(), path.c_str()) != 0) {
-+            LLAMA_LOG_ERROR("%s: writing %s failed: %s\n", __func__, path.c_str(), strerror(errno));
++        if (!failed && rename(tmp.c_str(), path.c_str()) != 0) {
++            fail(errno);
++        }
++        if (failed) {
++            LLAMA_LOG_ERROR("%s: writing %s failed: %s\n", __func__, path.c_str(),
++                error == -1 ? "the backend tiled an expert to another size" : strerror(error));
 +            unlink(tmp.c_str());
 +            close(out);
 +            return false;
@@ -1264,7 +1285,7 @@ index 9899c77..9759209 100644
      // the ranges outside of the mappings with direct I/O are uploaded from their source
      void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
          const auto it = stages.find(backend);
-@@ -706,15 +1076,23 @@ struct moe_cache_reader {
+@@ -706,15 +1096,23 @@ struct moe_cache_reader {
          // the workers are idle between uploads
          pieces.clear();
          for (const range & r : ranges) {
@@ -1289,7 +1310,7 @@ index 9899c77..9759209 100644
                  const size_t n_read = GGML_PAD(skew + n, f->align);
                  const size_t start  = offs - skew;
                  pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-@@ -759,13 +1137,18 @@ struct moe_cache_reader {
+@@ -759,13 +1157,18 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
@@ -1310,7 +1331,7 @@ index 9899c77..9759209 100644
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1427,6 +1810,7 @@ struct llama_moe_cache::impl {
+@@ -1427,6 +1830,7 @@ struct llama_moe_cache::impl {
              // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
              // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
              size_t mapped = 0;
@@ -1318,7 +1339,7 @@ index 9899c77..9759209 100644
              for (const layer & l : layers) {
                  for (const ggml_tensor * t : l.experts) {
                      if (pins.has(t)) {
-@@ -1436,11 +1820,18 @@ struct llama_moe_cache::impl {
+@@ -1436,11 +1840,18 @@ struct llama_moe_cache::impl {
                      for (const auto & m : mappings) {
                          if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                              mapped += ggml_nbytes(t);
@@ -1337,7 +1358,7 @@ index 9899c77..9759209 100644
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                  const size_t mem_after     = llama_moe_cache_mem_available();
-@@ -1452,12 +1843,20 @@ struct llama_moe_cache::impl {
+@@ -1452,12 +1863,20 @@ struct llama_moe_cache::impl {
                      mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                  }
                  bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
@@ -1361,7 +1382,7 @@ index 9899c77..9759209 100644
                  if (direct_io) {
                      std::vector<ggml_backend_t> cache_backends;
                      for (const device & d : devices) {
-@@ -1465,10 +1864,27 @@ struct llama_moe_cache::impl {
+@@ -1465,10 +1884,27 @@ struct llama_moe_cache::impl {
                              cache_backends.push_back(d.backend);
                          }
                      }
