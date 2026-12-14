@@ -91,7 +91,7 @@ index 84b507d..8c9bf77 100644
  
      bool empty() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..25b941a 100644
+index 5fddbbf..d90caaa 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -35,6 +35,9 @@
@@ -927,7 +927,7 @@ index 5fddbbf..25b941a 100644
  
 +                // a long read goes to storage at once, before the answer: a crash or a kill while it
 +                // generates does not cost the read again
-+                if (snap_enabled() && slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.stats.n_prompt_processed >= snap_min) {
++                if (snap_enabled() && slot.task->type == SERVER_TASK_TYPE_COMPLETION && (int64_t) slot.stats.n_prompt_processed >= snap_min) {
 +                    snap_save_if_new(slot, 1, "prompt read");
 +                }
 +
