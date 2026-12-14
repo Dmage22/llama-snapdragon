@@ -587,14 +587,14 @@ index 5f158b6..a8b5247 100644
          }
 diff --git a/src/llama-moe-cache-io.h b/src/llama-moe-cache-io.h
 new file mode 100644
-index 0000000..220a362
+index 0000000..ed8943f
 --- /dev/null
 +++ b/src/llama-moe-cache-io.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,176 @@
 +#pragma once
 +
-+// The MoE cache reader's arithmetic and file handling that need no model: the slot size, where a piece ends and
-+// the claim on the pre-tiled side file's temporary file (LLAMA_MOE_CACHE_TILES). Kept apart from
++// The MoE cache reader's arithmetic and file handling that need no model: the slot size, where a piece ends, the
++// layout of the pre-tiled side file (LLAMA_MOE_CACHE_TILES) and the claim on its temporary file. Kept apart from
 +// llama-moe-cache.cpp so that tests can build them alone.
 +
 +#include <algorithm>
@@ -604,6 +604,7 @@ index 0000000..220a362
 +#include <cstdio>
 +#include <cstring>
 +#include <string>
++#include <vector>
 +
 +#if defined(__linux__)
 +#include <fcntl.h>
@@ -644,6 +645,50 @@ index 0000000..220a362
 +        }
 +    }
 +    return n;
++}
++
++// The tiles file, little endian: "LLMTILES", u32 format (LLAMA_MOE_TILES_FORMAT), u32 the backend's pretile version,
++// u64 entries, then per entry (LLAMA_MOE_TILES_ENTRY bytes) char name[64], u32 type, u32 0, u64 ne0, ne1, ne2,
++// raw slice, tiled slice, stride, offset of slice 0, offset of the tensor in its model file, size of that file.
++// The header is padded to the file's alignment, each slice to its stride (a multiple of the alignment), so that
++// every slice is one aligned direct read.
++// Format 2: the header is sized for the whole entries (format 1 sized them at 128 bytes and cut off the end).
++#define LLAMA_MOE_TILES_FORMAT 2
++#define LLAMA_MOE_TILES_ENTRY  (64 + 2*4 + 9*8)
++
++struct llama_moe_tiles_entry {
++    std::string name;
++    uint32_t type;
++    uint64_t ne0, ne1, ne2;
++    uint64_t raw, tiled, stride, offs, src_offs, file_size;
++};
++
++static inline size_t llama_moe_tiles_header_size(size_t n_entries, size_t align) {
++    return llama_moe_pad(24 + LLAMA_MOE_TILES_ENTRY*n_entries, align);
++}
++
++// the header of these entries, llama_moe_tiles_header_size() bytes
++static inline std::vector<uint8_t> llama_moe_tiles_header(uint32_t pretile_version, const std::vector<llama_moe_tiles_entry> & entries, size_t align) {
++    std::vector<uint8_t> header;
++    auto put     = [&](const void * v, size_t n) { header.insert(header.end(), (const uint8_t *) v, (const uint8_t *) v + n); };
++    auto put_u32 = [&](uint32_t v) { put(&v, sizeof(v)); };
++    auto put_u64 = [&](uint64_t v) { put(&v, sizeof(v)); };
++    put("LLMTILES", 8);
++    put_u32(LLAMA_MOE_TILES_FORMAT);
++    put_u32(pretile_version);
++    put_u64(entries.size());
++    for (const auto & e : entries) {
++        char name[64] = {};
++        strncpy(name, e.name.c_str(), sizeof(name) - 1);
++        put(name, sizeof(name));
++        put_u32(e.type);
++        put_u32(0);
++        for (uint64_t v : { e.ne0, e.ne1, e.ne2, e.raw, e.tiled, e.stride, e.offs, e.src_offs, e.file_size }) {
++            put_u64(v);
++        }
++    }
++    header.resize(llama_moe_tiles_header_size(entries.size(), align), 0);
++    return header;
 +}
 +
 +#if defined(__linux__)
@@ -723,7 +768,7 @@ index 0000000..220a362
 +}
 +#endif
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..2c27019 100644
+index 9899c77..9759209 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -4,11 +4,13 @@
@@ -778,7 +823,7 @@ index 9899c77..2c27019 100644
      };
  
      struct slot {
-@@ -499,11 +507,41 @@ struct moe_cache_reader {
+@@ -499,11 +507,38 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -798,10 +843,7 @@ index 9899c77..2c27019 100644
 +
 +    // LLAMA_MOE_CACHE_TILES: the experts already in the backend's tiled layout, in a side file written once
 +    // (LLAMA_MOE_CACHE_TILES_BUILD=1), so that an upload is a read and a copy instead of a read and a repack on
-+    // the CPU. Format, little endian: "LLMTILES", u32 format (1), u32 the backend's pretile version, u64 entries,
-+    // then per entry (128 bytes) char name[64], i32 type, i32 0, i64 ne0, ne1, ne2, u64 raw slice, tiled slice,
-+    // stride, offset of slice 0, offset of the tensor in its model file, size of that file; the header is padded
-+    // to 4 KiB, each slice to its stride (a multiple of 4 KiB), so that every slice is one aligned direct read.
++    // the CPU. Its format: llama-moe-cache-io.h (llama_moe_tiles_header).
 +    struct tile_entry {
 +        const ggml_tensor * w;
 +        size_t raw;    // bytes of a raw slice (an expert)
@@ -820,7 +862,7 @@ index 9899c77..2c27019 100644
  
      std::vector<file> files;
      std::unordered_map<ggml_backend_t, stage> stages;
-@@ -521,7 +559,8 @@ struct moe_cache_reader {
+@@ -521,7 +556,8 @@ struct moe_cache_reader {
      size_t n_taken = 0;
      bool   stop    = false;
  
@@ -830,7 +872,7 @@ index 9899c77..2c27019 100644
  #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
          size_t align_max = 1;
          for (const auto & m : model.get_mappings()) {
-@@ -535,7 +574,7 @@ struct moe_cache_reader {
+@@ -535,7 +571,7 @@ struct moe_cache_reader {
              const size_t align  = f->read_alignment();
              const bool   direct = f->has_direct_io();
  #endif
@@ -839,7 +881,7 @@ index 9899c77..2c27019 100644
                  LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
                  continue;
              }
-@@ -555,6 +594,32 @@ struct moe_cache_reader {
+@@ -555,6 +591,32 @@ struct moe_cache_reader {
              LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
              return;
          }
@@ -872,7 +914,7 @@ index 9899c77..2c27019 100644
          for (ggml_backend_t backend : backends) {
              ggml_backend_dev_t dev = ggml_backend_get_device(backend);
              ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-@@ -565,6 +630,12 @@ struct moe_cache_reader {
+@@ -565,6 +627,12 @@ struct moe_cache_reader {
                  buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                  pad  = align_max;
              }
@@ -885,7 +927,7 @@ index 9899c77..2c27019 100644
  #endif
              ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
-@@ -577,6 +648,13 @@ struct moe_cache_reader {
+@@ -577,6 +645,13 @@ struct moe_cache_reader {
              }
              stage & st = stages[backend];
              st.buf = std::move(buf);
@@ -899,7 +941,7 @@ index 9899c77..2c27019 100644
              for (int32_t i = 0; i < n_slots; ++i) {
                  st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
              }
-@@ -584,11 +662,11 @@ struct moe_cache_reader {
+@@ -584,11 +659,11 @@ struct moe_cache_reader {
          for (int32_t i = 0; i < n_threads; ++i) {
              workers.emplace_back([this] { worker(); });
          }
@@ -913,7 +955,7 @@ index 9899c77..2c27019 100644
          LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
  #endif
      }
-@@ -617,6 +695,11 @@ struct moe_cache_reader {
+@@ -617,6 +692,11 @@ struct moe_cache_reader {
          for (const file & f : files) {
              CloseHandle(f.fd);
          }
@@ -925,7 +967,7 @@ index 9899c77..2c27019 100644
  #endif
      }
  
-@@ -692,6 +775,315 @@ struct moe_cache_reader {
+@@ -692,6 +772,296 @@ struct moe_cache_reader {
          }
      }
  
@@ -997,35 +1039,16 @@ index 9899c77..2c27019 100644
 +        }
 +
 +        // the header this model and backend give
-+        std::vector<uint8_t> header;
-+        auto put = [&](const void * v, size_t n) { header.insert(header.end(), (const uint8_t *) v, (const uint8_t *) v + n); };
-+        auto put_u32 = [&](uint32_t v) { put(&v, sizeof(v)); };
-+        auto put_u64 = [&](uint64_t v) { put(&v, sizeof(v)); };
-+        put("LLMTILES", 8);
-+        put_u32(1);
-+        put_u32(pretile_version());
-+        put_u64(wants.size());
-+        const size_t header_size = GGML_PAD(24 + 128*wants.size(), tiles_align);
++        const size_t header_size = llama_moe_tiles_header_size(wants.size(), tiles_align);
 +        size_t offs = header_size;
++        std::vector<llama_moe_tiles_entry> entries;
 +        for (want & wt : wants) {
 +            wt.offs = offs;
 +            offs += wt.stride*wt.w->ne[2];
-+            char name[64] = {};
-+            snprintf(name, sizeof(name), "%s", wt.w->name);
-+            put(name, sizeof(name));
-+            put_u32((uint32_t) wt.w->type);
-+            put_u32(0);
-+            put_u64(wt.w->ne[0]);
-+            put_u64(wt.w->ne[1]);
-+            put_u64(wt.w->ne[2]);
-+            put_u64(wt.raw);
-+            put_u64(wt.tiled);
-+            put_u64(wt.stride);
-+            put_u64(wt.offs);
-+            put_u64(wt.src_offs);
-+            put_u64(wt.f->size);
++            entries.push_back({ wt.w->name, (uint32_t) wt.w->type, (uint64_t) wt.w->ne[0], (uint64_t) wt.w->ne[1], (uint64_t) wt.w->ne[2],
++                                wt.raw, wt.tiled, wt.stride, wt.offs, wt.src_offs, wt.f->size });
 +        }
-+        header.resize(header_size, 0);
++        const std::vector<uint8_t> header = llama_moe_tiles_header(pretile_version(), entries, tiles_align);
 +        const size_t file_size = offs;
 +
 +        // aligned buffers for direct I/O
@@ -1241,7 +1264,7 @@ index 9899c77..2c27019 100644
      // the ranges outside of the mappings with direct I/O are uploaded from their source
      void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
          const auto it = stages.find(backend);
-@@ -706,15 +1098,23 @@ struct moe_cache_reader {
+@@ -706,15 +1076,23 @@ struct moe_cache_reader {
          // the workers are idle between uploads
          pieces.clear();
          for (const range & r : ranges) {
@@ -1266,7 +1289,7 @@ index 9899c77..2c27019 100644
                  const size_t n_read = GGML_PAD(skew + n, f->align);
                  const size_t start  = offs - skew;
                  pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-@@ -759,13 +1159,18 @@ struct moe_cache_reader {
+@@ -759,13 +1137,18 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
@@ -1287,7 +1310,7 @@ index 9899c77..2c27019 100644
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1427,6 +1832,7 @@ struct llama_moe_cache::impl {
+@@ -1427,6 +1810,7 @@ struct llama_moe_cache::impl {
              // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
              // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
              size_t mapped = 0;
@@ -1295,7 +1318,7 @@ index 9899c77..2c27019 100644
              for (const layer & l : layers) {
                  for (const ggml_tensor * t : l.experts) {
                      if (pins.has(t)) {
-@@ -1436,11 +1842,18 @@ struct llama_moe_cache::impl {
+@@ -1436,11 +1820,18 @@ struct llama_moe_cache::impl {
                      for (const auto & m : mappings) {
                          if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                              mapped += ggml_nbytes(t);
@@ -1314,7 +1337,7 @@ index 9899c77..2c27019 100644
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                  const size_t mem_after     = llama_moe_cache_mem_available();
-@@ -1452,12 +1865,20 @@ struct llama_moe_cache::impl {
+@@ -1452,12 +1843,20 @@ struct llama_moe_cache::impl {
                      mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                  }
                  bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
@@ -1338,7 +1361,7 @@ index 9899c77..2c27019 100644
                  if (direct_io) {
                      std::vector<ggml_backend_t> cache_backends;
                      for (const device & d : devices) {
-@@ -1465,10 +1886,27 @@ struct llama_moe_cache::impl {
+@@ -1465,10 +1864,27 @@ struct llama_moe_cache::impl {
                              cache_backends.push_back(d.backend);
                          }
                      }

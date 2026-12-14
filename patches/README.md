@@ -36,8 +36,9 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     repack, 4 KiB-aligned per expert). Before a build the stale file is removed, the free space is
     checked (the file and 2 GiB to spare) and reserved with `fallocate`, so a shortage costs nothing,
     at this load or the next; one build at a time (its `.tmp` is locked), and a killed build's `.tmp`
-    is removed at the next load. The file is checked at every load: its header must match the
-    model's expert tensors and the backend's layout version, and the first expert of each tensor must
+    is removed at the next load. The file is checked at every load: its header (format in
+    `src/llama-moe-cache-io.h`; format 2 since Review 25, so a file written before is rewritten once) must
+    match the model's expert tensors and the backend's layout version, and the first expert of each tensor must
     equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
     backend side is four `get_proc_address` functions (`ggml_backend_pretile_version`,
     `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`).
