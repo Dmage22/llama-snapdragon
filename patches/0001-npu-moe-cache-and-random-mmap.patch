@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660..1f82e40 100644
+index 39d5660..b327124 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -684,6 +684,49 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
@@ -77,7 +77,7 @@ index 39d5660..1f82e40 100644
          return;
      }
      if (htp_tensor_is_stored_f16(tensor)) {
-@@ -2664,6 +2714,18 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+@@ -2664,13 +2714,38 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
  }
  
  static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
@@ -96,7 +96,30 @@ index 39d5660..1f82e40 100644
      if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
          return;
      }
-@@ -2821,12 +2883,19 @@ struct ggml_hexagon_mem_ranges {
+     HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
+-    std::vector<uint8_t> raw(ggml_nbytes(tensor));
+-    memcpy(raw.data(), tensor->data, raw.size());
+-    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
++    const int64_t n_slices = tensor->ne[2] * tensor->ne[3];
++    if (n_slices > 1 && htp_repack_tiled_range_ok(tensor->type)) {
++        // slice by slice (expert by expert) from the last, with a copy of one slice instead of the whole
++        // tensor (a MoE cache bank is hundreds of MB): a tiled slice is at least as large as a raw one, so
++        // tiled slice i only overlaps raw slices i and later, which are already copied by then
++        const size_t slice = (size_t) tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
++        std::vector<uint8_t> raw(slice);
++        for (int64_t i = n_slices - 1; i >= 0; --i) {
++            memcpy(raw.data(), (const uint8_t *) tensor->data + i * slice, slice);
++            htp_repack_tensor_tiled_range(tensor, raw.data(), i * slice, slice);
++        }
++    } else {
++        std::vector<uint8_t> raw(ggml_nbytes(tensor));
++        memcpy(raw.data(), tensor->data, raw.size());
++        htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
++    }
+     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+ }
+ 
+@@ -2821,12 +2896,19 @@ struct ggml_hexagon_mem_ranges {
  
  static ggml_hexagon_mem_range ggml_hexagon_mem_range_from_tensor(const ggml_tensor * tensor, ggml_hexagon_mem_range_type pt) {
      const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
@@ -117,7 +140,7 @@ index 39d5660..1f82e40 100644
              /*.pt =*/ pt,
          };
      } else {
-@@ -3042,6 +3111,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -3042,6 +3124,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -383,3 +406,20 @@ index 5f158b6..ab809ac 100644
          if (numa) {
              if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                  LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 9899c77..590d36c 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -565,6 +565,12 @@ struct moe_cache_reader {
+                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+                 pad  = align_max;
+             }
++#elif defined(__ANDROID__)
++            // unified memory too, and a device's host buffer (the Hexagon NPU's: FastRPC dma-buf memory)
++            // cannot take O_DIRECT reads, the kernel does not pin its pages: every read fails. Stage the
++            // reads in a plain CPU buffer, the upload from it is a copy into the device's memory anyway.
++            buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++            pad  = align_max;
+ #endif
+             ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
+             uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
