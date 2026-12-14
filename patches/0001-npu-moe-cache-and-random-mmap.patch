@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660..2de5001 100644
+index 39d5660..c946dc5 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -684,6 +684,139 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
@@ -215,20 +215,22 @@ index 39d5660..2de5001 100644
              /*.pt =*/ pt,
          };
      } else {
-@@ -3042,6 +3199,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -3042,6 +3199,14 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
-+    // tiled weights (and views of them, e.g. the MoE cache bank) do not copy as raw bytes: get/set instead
++    // a view of a tiled weight (the MoE cache bank) is not its bytes: its rows are spread over the root's tiles, and
++    // the flag below would mark a part of the root. get/set instead. A whole tiled weight copies as upstream does:
++    // its bytes, the copy marked tiled.
 +    size_t raw_offs = 0;
-+    if (htp_tiled_root(src, &raw_offs) != nullptr || htp_tiled_root(dst, &raw_offs) != nullptr) {
++    if ((src->view_src && htp_tiled_root(src, &raw_offs) != nullptr) || (dst->view_src && htp_tiled_root(dst, &raw_offs) != nullptr)) {
 +        return false;
 +    }
 +
      dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
  
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
-@@ -3572,6 +3735,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+@@ -3572,6 +3737,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
      if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
      }

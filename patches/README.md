@@ -8,8 +8,9 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
   - Hexagon: llama.cpp's MoE cache (`--moe-cache-mib`) hands the expert matmul a view of its bank,
     which the backend refused to tile, and the NPU has no kernel for untiled expert matmuls, so the
     cache switched itself off. A leading view of a weight now tiles with its root and passes the matmul type gate (which refused all quantized views), its memory range spans the root's tiled size; writes into a tiled
-    weight re-tile the expert slices they touch (partial writes merged), reads and device copies of
-    tiled views go through the root. Every tiled type's repack takes slice ranges (the K-quants, IQ4_XS, Q2_0 and NVFP4 gained it), so a
+    weight re-tile the expert slices they touch (partial writes merged), reads of tiled views go
+    through the root, and a device copy of one goes through get/set (a whole tiled weight still copies on
+    the DSP, as upstream). Every tiled type's repack takes slice ranges (the K-quants, IQ4_XS, Q2_0 and NVFP4 gained it), so a
     write of one expert re-tiles that expert only, and the runtime repack of a 3D weight goes slice by slice
     (one expert of scratch instead of a copy of the whole bank; from the last slice, or from the first for
     F32, whose tiled F16 slices are the smaller).
