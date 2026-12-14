@@ -1,6 +1,8 @@
-# Upstream llama.cpp for Android with its Snapdragon backends (Hexagon NPU and Adreno OpenCL),
-# built as llama.cpp's docs/backend/snapdragon/README.md says, in Qualcomm's own toolchain image,
-# and published as the rolling `latest` release for Termux. Started by hand only.
+# llama.cpp for Android with its Snapdragon backends (Hexagon NPU and Adreno OpenCL), built as
+# llama.cpp's docs/backend/snapdragon/README.md says, in Qualcomm's own toolchain image. On this
+# branch (streaming) the commit the patches are made for, with patches/*.patch applied in order,
+# published as the `streaming-build` pre-release for Termux (main's plain build is `latest`).
+# Started by hand only.
 name: build
 
 on:

@@ -1,14 +1,19 @@
 # llama-snapdragon
 
-Upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) built for arm64 Android with its
-Snapdragon backends, the Hexagon NPU (`HTP0`) and the Adreno GPU (`GPUOpenCL`), to run from Termux.
-The build follows llama.cpp's own
+[llama.cpp](https://github.com/ggml-org/llama.cpp) built for arm64 Android with its Snapdragon
+backends, the Hexagon NPU (`HTP0`) and the Adreno GPU (`GPUOpenCL`), to run from Termux. The build
+follows llama.cpp's own
 [Snapdragon docs](https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/snapdragon/README.md)
-in Qualcomm's public toolchain image (`ghcr.io/snapdragon-toolchain/arm64-android`); nothing is
-patched. The workflow is started by hand, and each run replaces the
-[`latest` release](../../releases/tag/latest): `llama.cpp-snapdragon-android.tar.xz` and its
-`sha256sums.txt`. The llama.cpp commit and toolchain are in the release notes and in the tarball
-(`LLAMA_COMMIT`, `TOOLCHAIN`).
+in Qualcomm's public toolchain image (`ghcr.io/snapdragon-toolchain/arm64-android`). The workflow is
+started by hand. The llama.cpp commit and toolchain are in the release notes and in the tarball
+(`LLAMA_COMMIT`, `TOOLCHAIN`, and on this branch `PATCHES`).
+
+**This branch, `streaming`, is patched**: its workflow applies `patches/*.patch` (described in
+[patches/README.md](patches/README.md), tested by [tests/](tests/README.md)) to the llama.cpp commit
+they are made for, and publishes the
+[`streaming-build` pre-release](../../releases/tag/streaming-build). The plain upstream build is
+`main`'s, the [`latest` release](../../releases/tag/latest): `llama.cpp-snapdragon-android.tar.xz` and
+its `sha256sums.txt`, which the steps below install.
 
 ## In Termux
 
