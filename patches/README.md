@@ -43,8 +43,10 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     tokens and the checkpoint files it uses (shared, not copied; a checkpoint file goes when nothing
     holds it, and at startup when no index names it). Written when a slot goes idle with
     `LLAMA_SERVER_SNAPSHOT_TOKENS` new tokens since its last snapshot (default 8192) or holding a
-    conversation that has none yet (its opening); before the server sleeps or stops, with any new
-    tokens; and before another conversation takes the slot over. Slots under
+    conversation that has none yet (its opening); as soon as a task has read `LLAMA_SERVER_SNAPSHOT_MIN`
+    prompt tokens or more, before it generates (a crash or kill during the answer does not cost that
+    read again); before the server sleeps or stops, with any new tokens; and before another
+    conversation takes the slot over. Slots under
     `LLAMA_SERVER_SNAPSHOT_MIN` tokens (default 4096) are not written; `LLAMA_SERVER_SNAPSHOT_MAX`
     are kept (default 4), the least recently used go first. Not made for lora adapters or a draft model.
   - A new task starts from the snapshot that saves it the most prompt processing when that beats what
