@@ -14,5 +14,7 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
   - MoE cache reader: on Android the direct-I/O reads are staged in a plain CPU buffer; O_DIRECT into the
     NPU's FastRPC dma-buf host buffer fails on every read.
   - mmap: on Android the model files are mapped for random access (no `FADV_SEQUENTIAL`, no
-    whole-file `WILLNEED`, `MADV_RANDOM`): readahead read ~10 GB per token for ~0.5 GB used.
-    `LLAMA_MMAP_RANDOM=0` restores the old behaviour.
+    whole-file `WILLNEED`): readahead read ~10 GB per token for ~0.5 GB used. Only the lazy tensors
+    (the n-gram table's row lookups) get `MADV_RANDOM`; experts keep normal readahead, since prompt
+    batches compute them on the CPU from the file and read each whole (page by page, a batch took
+    ~40 s). `LLAMA_MMAP_RANDOM=0` restores the old behaviour.

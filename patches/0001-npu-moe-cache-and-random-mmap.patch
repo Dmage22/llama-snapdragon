@@ -369,18 +369,20 @@ index 178d89e..7ed6d16 100644
  
  #endif // HTP_REPACK_H
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 5f158b6..ab809ac 100644
+index 5f158b6..a8b5247 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
-@@ -712,8 +712,22 @@ struct llama_mmap::impl {
+@@ -712,8 +712,24 @@ struct llama_mmap::impl {
          int fd = file->file_id();
          int flags = MAP_SHARED;
          if (numa) { prefetch = 0; }
 +        // Random access: a model larger than the free RAM (a phone streaming MoE experts and lazy tensors
-+        // from storage) reads scattered pieces of the file on every token, and readahead turns each into
-+        // megabytes, many times what is used (measured on Android: ~10 GB read per token for ~0.5 GB used).
-+        // Only the touched pages are read then, and nothing is prefetched as a whole. On by default on
-+        // Android, LLAMA_MMAP_RANDOM=0/1 overrides.
++        // from storage) reads scattered pieces of the file on every token, and the whole-file sequential
++        // hint and prefetch turn each into megabytes, many times what is used (measured on Android: ~10 GB
++        // read per token for ~0.5 GB used). So neither is applied; the lazy tensors (scattered row lookups)
++        // are read page by page (MADV_RANDOM below), the rest keeps the kernel's normal readahead, which
++        // CPU-computed experts need: an expert is read whole, and page by page a prompt batch over 20 GB of
++        // experts took ~40 s. On by default on Android, LLAMA_MMAP_RANDOM=0/1 overrides.
 +        const bool random_access = [] {
 +            const char * env = getenv("LLAMA_MMAP_RANDOM");
 +#ifdef __ANDROID__
@@ -396,16 +398,6 @@ index 5f158b6..ab809ac 100644
              LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                      strerror(errno));
          }
-@@ -746,6 +760,9 @@ struct llama_mmap::impl {
-         for (const auto & range : lazy_ranges) {
-             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
-         }
-+        if (random_access && !numa) {
-+            advise(0, file->size(), POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
-+        }
-         if (numa) {
-             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
-                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
 index 9899c77..590d36c 100644
 --- a/src/llama-moe-cache.cpp
