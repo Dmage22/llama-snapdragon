@@ -507,11 +507,64 @@ index 5f158b6..a8b5247 100644
              LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                      strerror(errno));
          }
+diff --git a/src/llama-moe-cache-io.h b/src/llama-moe-cache-io.h
+new file mode 100644
+index 0000000..4903c80
+--- /dev/null
++++ b/src/llama-moe-cache-io.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++// The MoE cache reader's arithmetic that needs no model: the slot size and where a piece ends. Kept apart from
++// llama-moe-cache.cpp so that tests can build it alone.
++
++#include <algorithm>
++#include <cstddef>
++
++static inline size_t llama_moe_pad(size_t x, size_t n) {
++    return (x + n - 1) / n * n;
++}
++
++// the bytes of a reader slot: at least base, and when the destination is stored tiled expert by expert (Hexagon)
++// enough for one whole expert in one piece, read raw with direct I/O (skewed by up to align - 1 bytes, padded to
++// align) or read pre-tiled (padded to tiles_align). A piece that ended inside an expert made the backend merge
++// that expert through an unpack and repack, which is not exact for every type (R25-llama-moe-1).
++static inline size_t llama_moe_cache_slot_size(size_t base, bool whole_experts, size_t raw_max, size_t tiled_max,
++                                               size_t align, size_t tiles_align) {
++    size_t res = base;
++    if (whole_experts) {
++        const size_t need_raw   = raw_max > 0 ? llama_moe_pad(raw_max + align - 1, align) : 0;
++        const size_t need_tiled = tiled_max > 0 ? llama_moe_pad(tiled_max, tiles_align) : 0;
++        res = std::max(res, std::max(need_raw, need_tiled));
++    }
++    return llama_moe_pad(res, std::max(align, tiles_align));
++}
++
++// the raw bytes of the next piece of a range: [dst_offs, dst_offs + remaining) of the destination, the piece's
++// file offset skew bytes past an aligned start; a destination tiled by units of unit bytes (0: not tiled) gets
++// pieces that end at unit boundaries whenever a unit fits in what the slot has left
++static inline size_t llama_moe_cache_piece(size_t dst_offs, size_t remaining, size_t skew, size_t slot_size, size_t unit) {
++    size_t n = std::min(remaining, slot_size - skew);
++    if (unit > 0 && unit <= slot_size - skew) {
++        const size_t end = (dst_offs + n) / unit * unit;
++        if (end > dst_offs) {
++            n = end - dst_offs;
++        }
++    }
++    return n;
++}
++
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..e591fb9 100644
+index 9899c77..6c61d54 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -9,6 +9,7 @@
+@@ -4,11 +4,13 @@
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
++#include "llama-moe-cache-io.h"
+ #include "llama-model.h"
+ 
  #include "ggml-cpp.h"
  
  #include <algorithm>
@@ -519,7 +572,7 @@ index 9899c77..e591fb9 100644
  #include <array>
  #include <cerrno>
  #include <cmath>
-@@ -21,11 +22,14 @@
+@@ -21,11 +23,14 @@
  #include <sstream>
  #include <stdexcept>
  #include <thread>
@@ -534,7 +587,22 @@ index 9899c77..e591fb9 100644
  #include <unistd.h>
  #elif defined(__APPLE__)
  #include <fcntl.h>
-@@ -491,6 +495,7 @@ struct moe_cache_reader {
+@@ -460,9 +465,11 @@ struct moe_cache_reader {
+         size_t          size;
+     };
+ 
+-    static constexpr int32_t n_threads = 8;
+-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
++    static constexpr int32_t n_threads     = 8;
++    static constexpr size_t  slot_size_min = 2ull*1024*1024;  // per read
++    static constexpr size_t  stage_bytes   = 64ull*1024*1024; // of slots per device, so that the reads run ahead of the uploads
++    size_t  slot_size = slot_size_min;                         // larger when one expert must fit in one (see the constructor)
++    int32_t n_slots   = (int32_t) (stage_bytes / slot_size_min);
+ 
+ #ifdef _WIN32
+     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+@@ -491,6 +498,7 @@ struct moe_cache_reader {
          const uint8_t * src;
          size_t          skew;   // of src in buf
          size_t          n;      // bytes uploaded
@@ -542,7 +610,7 @@ index 9899c77..e591fb9 100644
      };
  
      struct slot {
-@@ -499,11 +504,40 @@ struct moe_cache_reader {
+@@ -499,11 +507,40 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -583,7 +651,59 @@ index 9899c77..e591fb9 100644
  
      std::vector<file> files;
      std::unordered_map<ggml_backend_t, stage> stages;
-@@ -565,6 +599,12 @@ struct moe_cache_reader {
+@@ -521,7 +558,8 @@ struct moe_cache_reader {
+     size_t n_taken = 0;
+     bool   stop    = false;
+ 
+-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
++    // experts: the host expert tensors the uploads read from
++    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<const ggml_tensor *> & experts) {
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+@@ -535,7 +573,7 @@ struct moe_cache_reader {
+             const size_t align  = f->read_alignment();
+             const bool   direct = f->has_direct_io();
+ #endif
+-            if (!direct || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
++            if (!direct || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size_min) {
+                 LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                 continue;
+             }
+@@ -555,6 +593,32 @@ struct moe_cache_reader {
+             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
+             return;
+         }
++        // a backend that stores its weights tiled expert by expert (Hexagon) re-tiles every expert a piece touches,
++        // and merges one that a piece ends inside through an unpack and repack that is not exact for every type: the
++        // slots then hold a whole expert, raw or pre-tiled, and the staging memory stays the same with fewer slots
++        {
++            bool whole_experts = false;
++            pretile_t pretile_size = nullptr;
++            for (ggml_backend_t backend : backends) {
++                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++                if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_slice_size") != nullptr) {
++                    whole_experts = true;
++                    if (pretile_size == nullptr) {
++                        pretile_size = (pretile_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pretile");
++                    }
++                }
++            }
++            size_t raw_max   = 0;
++            size_t tiled_max = 0;
++            for (const ggml_tensor * t : experts) {
++                raw_max = std::max(raw_max, (size_t) t->nb[2]);
++                if (pretile_size != nullptr) {
++                    tiled_max = std::max(tiled_max, pretile_size(t->type, t->ne[0], t->ne[1], nullptr, nullptr));
++                }
++            }
++            slot_size = llama_moe_cache_slot_size(slot_size_min, whole_experts, raw_max, tiled_max, align_max, tiles_align);
++            n_slots   = std::max<int32_t>(n_threads + 1, (int32_t) (stage_bytes / slot_size));
++        }
+         for (ggml_backend_t backend : backends) {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+@@ -565,6 +629,12 @@ struct moe_cache_reader {
                  buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                  pad  = align_max;
              }
@@ -596,7 +716,7 @@ index 9899c77..e591fb9 100644
  #endif
              ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
-@@ -577,6 +617,13 @@ struct moe_cache_reader {
+@@ -577,6 +647,13 @@ struct moe_cache_reader {
              }
              stage & st = stages[backend];
              st.buf = std::move(buf);
@@ -610,7 +730,21 @@ index 9899c77..e591fb9 100644
              for (int32_t i = 0; i < n_slots; ++i) {
                  st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
              }
-@@ -617,6 +664,11 @@ struct moe_cache_reader {
+@@ -584,11 +661,11 @@ struct moe_cache_reader {
+         for (int32_t i = 0; i < n_threads; ++i) {
+             workers.emplace_back([this] { worker(); });
+         }
+-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
++        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %.2f MiB per device\n", __func__, n_threads, n_slots, slot_size/1024.0/1024.0);
+ #else
+         GGML_UNUSED(model);
+         GGML_UNUSED(backends);
+-        GGML_UNUSED(n_slots);
++        GGML_UNUSED(experts);
+         LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
+ #endif
+     }
+@@ -617,6 +694,11 @@ struct moe_cache_reader {
          for (const file & f : files) {
              CloseHandle(f.fd);
          }
@@ -622,7 +756,7 @@ index 9899c77..e591fb9 100644
  #endif
      }
  
-@@ -692,6 +744,310 @@ struct moe_cache_reader {
+@@ -692,6 +774,310 @@ struct moe_cache_reader {
          }
      }
  
@@ -933,7 +1067,7 @@ index 9899c77..e591fb9 100644
      // the ranges outside of the mappings with direct I/O are uploaded from their source
      void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
          const auto it = stages.find(backend);
-@@ -706,15 +1062,28 @@ struct moe_cache_reader {
+@@ -706,15 +1092,23 @@ struct moe_cache_reader {
          // the workers are idle between uploads
          pieces.clear();
          for (const range & r : ranges) {
@@ -948,22 +1082,17 @@ index 9899c77..e591fb9 100644
 +            // a destination the backend stores tiled slice by slice (Hexagon) re-tiles each slice a piece touches, and a
 +            // piece that ends inside a slice makes it merge the slice with what it holds (an unpack and repack that is
 +            // not exact for every type): the pieces end at slice boundaries then
++            // (the slots are sized for a whole expert then, see the constructor)
 +            const size_t unit = st.tiled_slice_size != nullptr && st.tiled_slice_size(r.dst) > 0 ? r.dst->nb[2] : 0;
              for (size_t done = 0; done < r.size; ) {
                  const size_t offs   = (r.src - f->addr) + done;
                  const size_t skew   = offs & (f->align - 1);
 -                const size_t n      = std::min(r.size - done, slot_size - skew);
-+                size_t n            = std::min(r.size - done, slot_size - skew);
-+                if (unit > 0 && unit <= slot_size - skew) {
-+                    const size_t end = (r.offs + done + n) / unit * unit;
-+                    if (end > r.offs + done) {
-+                        n = end - (r.offs + done);
-+                    }
-+                }
++                const size_t n      = llama_moe_cache_piece(r.offs + done, r.size - done, skew, slot_size, unit);
                  const size_t n_read = GGML_PAD(skew + n, f->align);
                  const size_t start  = offs - skew;
                  pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-@@ -759,13 +1128,18 @@ struct moe_cache_reader {
+@@ -759,13 +1153,18 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
@@ -984,7 +1113,28 @@ index 9899c77..e591fb9 100644
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1469,6 +1843,22 @@ struct llama_moe_cache::impl {
+@@ -1427,6 +1826,7 @@ struct llama_moe_cache::impl {
+             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
+             // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
+             size_t mapped = 0;
++            std::vector<const ggml_tensor *> mapped_experts;
+             for (const layer & l : layers) {
+                 for (const ggml_tensor * t : l.experts) {
+                     if (pins.has(t)) {
+@@ -1436,6 +1836,7 @@ struct llama_moe_cache::impl {
+                     for (const auto & m : mappings) {
+                         if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
+                             mapped += ggml_nbytes(t);
++                            mapped_experts.push_back(t);
+                             break;
+                         }
+                     }
+@@ -1465,10 +1866,26 @@ struct llama_moe_cache::impl {
+                             cache_backends.push_back(d.backend);
+                         }
+                     }
+-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends);
++                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, mapped_experts);
                      if (reader->stages.empty()) {
                          reader.reset();
                      }
