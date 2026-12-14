@@ -29,3 +29,23 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
     backend side is four `get_proc_address` functions (`ggml_backend_pretile_version`,
     `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`).
+
+- `0002-server-storage-snapshots.patch`: llama-server keeps its conversations on storage, so one
+  outlives the server's idle sleep (`--sleep-idle-seconds` drops every state), a restart, or Android
+  killing it for memory. `LLAMA_SERVER_SNAPSHOT_DIR=<dir>` turns it on.
+  - A slot is written (the `/slots` save format: state, context checkpoints, draft state, plus a small
+    index file of its tokens and checkpoint positions) when it goes idle with
+    `LLAMA_SERVER_SNAPSHOT_TOKENS` new tokens since its last snapshot (default 16384), or holding a
+    conversation that has none yet (its opening); before the server sleeps, with any new tokens; and
+    before another conversation takes the slot over. Slots under `LLAMA_SERVER_SNAPSHOT_MIN` tokens
+    (default 4096) are not written. `LLAMA_SERVER_SNAPSHOT_MAX` files are kept (default 4), the least
+    recently used go first.
+  - A new task starts from the snapshot that saves it the most prompt processing when that beats what
+    the slot holds by more than 256 tokens: all of a snapshot whose tokens are the prompt's prefix,
+    otherwise (a state that cannot be rolled back) its last checkpoint inside the shared prefix. So a
+    new session reuses another's opening through the checkpoint at its first user message.
+  - A snapshot replaces the earlier one of the same conversation: the tokens it shares with it reach
+    all but the last answer (at most max(4096, 10%) tokens short, a chat template may drop the
+    reasoning from the history). Writes go to `.tmp` names and are renamed, the index last; a slot file
+    without its index is a partial write and is removed at startup.
+  - The slot save and restore tasks now share `slot_save_file`/`slot_load_file` with the snapshots.
