@@ -1,5 +1,97 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcb..9bc9b5f 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2434,7 +2434,26 @@ size_t common_prompt_checkpoint::size() const {
+ }
+ 
+ bool common_prompt_checkpoint::empty() const {
+-    return data_tgt.empty();
++    return data_tgt.empty() && !file_tgt;
++}
++
++bool common_prompt_checkpoint::read_file_tgt(common_state_data & out) const {
++    if (!file_tgt) {
++        return false;
++    }
++    FILE * f = fopen(file_tgt->c_str(), "rb");
++    if (f == nullptr) {
++        return false;
++    }
++    bool ok = fseek(f, 0, SEEK_END) == 0;
++    const long n = ok ? ftell(f) : -1;
++    ok = ok && n > 0 && fseek(f, 0, SEEK_SET) == 0;
++    if (ok) {
++        out.resize((size_t) n);
++        ok = fread(out.data(), 1, (size_t) n, f) == (size_t) n;
++    }
++    fclose(f);
++    return ok;
+ }
+ 
+ void common_prompt_checkpoint::clear() {
+@@ -2446,6 +2465,7 @@ void common_prompt_checkpoint::clear() {
+     data_tgt.clear();
+     data_dft.clear();
+     data_spec.clear();
++    file_tgt.reset();
+ }
+ 
+ void common_prompt_checkpoint::update_pos(
+@@ -2502,7 +2522,15 @@ bool common_prompt_checkpoint::load_tgt(
+     }
+ 
+     if (data_tgt.empty()) {
+-        return true;
++        if (!file_tgt) {
++            return true;
++        }
++        common_state_data data;
++        if (!read_file_tgt(data)) {
++            return false;
++        }
++        const size_t n = llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq_id, flags);
++        return n == data.size();
+     }
+ 
+     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+@@ -2527,6 +2555,7 @@ bool common_prompt_checkpoint::load_dft(
+ 
+ void common_prompt_checkpoint::clear_tgt() {
+     data_tgt.clear();
++    file_tgt.reset();
+ }
+ 
+ void common_prompt_checkpoint::clear_dft() {
+diff --git a/common/common.h b/common/common.h
+index 84b507d..8c9bf77 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -12,6 +12,7 @@
+ #include <list>
+ #include <set>
+ #include <sstream>
++#include <memory>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -1380,6 +1381,14 @@ struct common_prompt_checkpoint {
+     // (e.g. eagle3's deferred-boundary g_embd row)
+     std::vector<uint8_t> data_spec;
+ 
++    // (optional) the target state kept in this file instead of data_tgt, read back when the checkpoint
++    // is loaded; what happens to the file when the last holder goes is up to whoever made the pointer
++    std::shared_ptr<const std::string> file_tgt;
++
++    // read the target state from file_tgt, false if there is none or it cannot be read
++    bool read_file_tgt(common_state_data & out) const;
++
++    // the memory it holds, a target state in a file not included
+     size_t size() const;
+ 
+     bool empty() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..0c95f86 100644
+index 5fddbbf..c3b57bd 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -35,6 +35,9 @@
@@ -7,20 +99,32 @@ index 5fddbbf..0c95f86 100644
  #include <utility>
  #include <fstream>
 +#include <chrono>
-+#include <map>
 +#include <cstring>
++#include <map>
  
  // fix problem with std::min and std::max
  #if defined(_WIN32)
-@@ -1196,6 +1199,7 @@ private:
+@@ -1091,6 +1094,11 @@ public:
+     }
+ 
+     ~server_context_impl() {
++        if (!sleeping) {
++            snap_slots(/* final = */ true, "stop");
++        }
++        // the checkpoint files the slots and snapshots hold stay for the next start, which removes the unused ones
++        snap_keep_files->store(true);
+         if (!sleeping) {
+             // destroy() is already called when entering sleeping state
+             // we don't call it again here to avoid double free
+@@ -1196,6 +1204,7 @@ private:
                  // note: for sleeping == false, event is emitted by load_model()
              }
              SRV_INF("%s", "server is entering sleeping state\n");
-+            snap_slots(/* on_sleep = */ true);
++            snap_slots(/* final = */ true, "sleep");
              destroy();
          } else {
              SRV_INF("%s", "server is exiting sleeping state\n");
-@@ -1691,6 +1695,8 @@ private:
+@@ -1691,6 +1700,8 @@ private:
  
          GGML_ASSERT(!sleeping);
  
@@ -29,7 +133,36 @@ index 5fddbbf..0c95f86 100644
          // wiring up server queues
          queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
              return process_single_task(std::move(task), is_yielding);
-@@ -3016,6 +3022,484 @@ private:
+@@ -2793,6 +2804,9 @@ private:
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+ 
++        // with storage snapshots, the target state goes to storage now
++        snap_ckpt_offload(slot, cur);
++
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
+         SLT_TRC(slot,
+@@ -2861,7 +2875,17 @@ private:
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
++            if (cur.data_tgt.empty() && cur.file_tgt) {
++                // kept on storage (LLAMA_SERVER_SNAPSHOT_DIR)
++                common_state_data data;
++                if (!cur.read_file_tgt(data)) {
++                    SLT_WRN(slot, "cannot read context checkpoint '%s'\n", cur.file_tgt->c_str());
++                    return false;
++                }
++                ckpt_write_buf(ofs, data, n_written);
++            } else {
++                ckpt_write_buf(ofs, cur.data_tgt, n_written);
++            }
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);
+         }
+@@ -3016,6 +3040,633 @@ private:
          return n_read;
      }
  
@@ -73,11 +206,9 @@ index 5fddbbf..0c95f86 100644
 +        return true;
 +    }
 +
-+    // read a slot from a file written by slot_save_file(), the slot is cleared on failure
-+    bool slot_load_file(server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err) {
-+        n_bytes = 0;
-+
-+        size_t nread = 0;
++    // read a slot's tokens and llama state from a file, nread is where the state ends in it; the slot is cleared on failure
++    bool slot_load_state(server_slot & slot, const std::string & filepath, size_t & nread, std::string & err) {
++        nread = 0;
 +        try {
 +            size_t n_packed = 0;
 +            llama_tokens packed;
@@ -108,6 +239,17 @@ index 5fddbbf..0c95f86 100644
 +            err = e.what();
 +            return false;
 +        }
++        return true;
++    }
++
++    // read a slot from a file written by slot_save_file(), the slot is cleared on failure
++    bool slot_load_file(server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err) {
++        n_bytes = 0;
++
++        size_t nread = 0;
++        if (!slot_load_state(slot, filepath, nread, err)) {
++            return false;
++        }
 +
 +        // nread is the end offset of the llama state payload within the file
 +        const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
@@ -118,33 +260,47 @@ index 5fddbbf..0c95f86 100644
 +    }
 +
 +    //
-+    // storage snapshots (LLAMA_SERVER_SNAPSHOT_DIR)
++    // storage snapshots and checkpoints (LLAMA_SERVER_SNAPSHOT_DIR)
 +    //
-+    // The slots' states are kept on storage, so a conversation outlives the server: its sleep, a restart,
-+    // or a kill by the system for memory. A slot is written when it goes idle with enough new tokens since
-+    // its last snapshot, before the server sleeps, and before another conversation takes the slot over.
-+    // A new task starts from the snapshot that saves it the most prompt processing, when that beats the slot.
-+    // The files are slot files (the /slots save format) with a small index file each.
++    // For a device whose RAM is short: the context checkpoints go to storage as they are made (only their
++    // positions stay in memory), and the slots' states are kept on storage, so a conversation outlives the
++    // server: its sleep, a stop, or a kill by the system for memory. A slot is written when it goes idle
++    // with enough new tokens since its last snapshot (or holding a conversation that has none yet), before
++    // the server sleeps or stops, and before another conversation takes the slot over. A new task starts
++    // from the snapshot that saves it the most prompt processing, when that beats the slot.
++    //
++    // <dir>/<id>.snap       the slot's tokens and llama state (llama_state_seq_save_file)
++    // <dir>/<id>.snap.meta  its index: the tokens and the checkpoints it uses, written last
++    // <dir>/ckpt/<id>.ckpt  one checkpoint's target state, shared by the slot and the snapshots that use it;
++    //                       removed when nothing holds it any more, and at startup when no index names it
 +    //
 +
 +    struct snap_entry {
-+        std::string          path;    // the slot file; its index is path + ".meta"
-+        server_tokens        tokens;
-+        std::vector<int64_t> ckpts;   // n_tokens of the context checkpoints in the file
-+        int64_t              t_used = 0;
-+        size_t               bytes  = 0;
++        std::string   path;
++        server_tokens tokens;
++        std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
++        int64_t       t_used = 0;
++        size_t        bytes  = 0;
 +    };
 +
 +    std::string             snap_dir;
-+    int64_t                 snap_every = 16384; // new tokens before an idle slot is written again
++    std::string             snap_ckpt_dir;
++    int64_t                 snap_every = 8192;  // new tokens before an idle slot is written again
 +    int64_t                 snap_min   = 4096;  // smaller slots are not written
-+    size_t                  snap_max   = 4;     // files kept, the least recently used go first
++    size_t                  snap_max   = 4;     // snapshots kept, the least recently used go first
 +    std::vector<snap_entry> snaps;
 +    uint64_t                snap_seq   = 0;
 +    std::map<int, size_t>   snap_failed;        // slot id -> its size when a write failed
 +
++    // set when the server shuts down: the checkpoint files it still holds stay for the next start
++    std::shared_ptr<std::atomic<bool>> snap_keep_files = std::make_shared<std::atomic<bool>>(false);
++
 +    static constexpr uint32_t SNAP_META_MAGIC   = 0x4d50534e; // "NSPM"
-+    static constexpr uint32_t SNAP_META_VERSION = 1;
++    static constexpr uint32_t SNAP_META_VERSION = 2;
++
++    bool snap_enabled() const {
++        return !snap_dir.empty();
++    }
 +
 +    static int64_t snap_now_ms() {
 +        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -155,9 +311,60 @@ index 5fddbbf..0c95f86 100644
 +        std::filesystem::remove(path, ec);
 +    }
 +
-+    static std::vector<int64_t> snap_ckpts(const server_prompt & prompt) {
++    static bool snap_has_suffix(const std::string & f, const char * suffix) {
++        const size_t n = strlen(suffix);
++        return f.size() >= n && f.compare(f.size() - n, n, suffix) == 0;
++    }
++
++    std::string snap_new_name(const char * ext) {
++        return string_format("%" PRId64 "-%" PRIu64 "%s", snap_now_ms(), ++snap_seq, ext);
++    }
++
++    // the owner of a checkpoint file: removes it when the last holder goes, unless the server is shutting down
++    std::shared_ptr<const std::string> snap_ckpt_holder(const std::string & path) const {
++        auto keep = snap_keep_files;
++        return std::shared_ptr<const std::string>(new std::string(path), [keep](const std::string * p) {
++            if (!keep->load()) {
++                snap_remove(*p);
++            }
++            delete p;
++        });
++    }
++
++    // move a new checkpoint's target state to storage; it stays in memory if that fails
++    void snap_ckpt_offload(server_slot & slot, common_prompt_checkpoint & cur) {
++        if (!snap_enabled() || cur.data_tgt.empty()) {
++            return;
++        }
++        const int64_t t_start = ggml_time_us();
++        const std::string path = snap_ckpt_dir + "/" + snap_new_name(".ckpt");
++        const std::string tmp  = path + ".tmp";
++
++        bool ok = false;
++        if (FILE * f = fopen(tmp.c_str(), "wb")) {
++            ok = fwrite(cur.data_tgt.data(), 1, cur.data_tgt.size(), f) == cur.data_tgt.size();
++            ok = (fclose(f) == 0) && ok;
++        }
++        std::error_code ec;
++        if (ok) {
++            std::filesystem::rename(tmp, path, ec);
++            ok = !ec;
++        }
++        if (!ok) {
++            SLT_WRN(slot, "snapshots: cannot write checkpoint '%s', kept in memory\n", path.c_str());
++            snap_remove(tmp);
++            return;
++        }
++        SLT_INF(slot, "snapshots: checkpoint at %" PRId64 " tokens, %.1f MiB to storage in %.0f ms\n",
++                cur.n_tokens, (double) cur.data_tgt.size() / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
++        cur.file_tgt = snap_ckpt_holder(path);
++        common_state_data().swap(cur.data_tgt);
++    }
++
++    template <typename List>
++    static std::vector<int64_t> snap_ckpt_pos(const List & ckpts) {
 +        std::vector<int64_t> res;
-+        for (const auto & ckpt : prompt.checkpoints) {
++        for (const auto & ckpt : ckpts) {
 +            res.push_back(ckpt->n_tokens);
 +        }
 +        return res;
@@ -206,6 +413,10 @@ index 5fddbbf..0c95f86 100644
 +        return best;
 +    }
 +
++    static std::string snap_basename(const std::string & path) {
++        return std::filesystem::path(path).filename().string();
++    }
++
 +    bool snap_write_meta(const std::string & path, const snap_entry & e) const {
 +        std::vector<char> packed;
 +        try {
@@ -214,49 +425,86 @@ index 5fddbbf..0c95f86 100644
 +            return false;
 +        }
 +        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-+        const uint32_t magic   = SNAP_META_MAGIC;
-+        const uint32_t version = SNAP_META_VERSION;
-+        const uint64_t n_packed = packed.size();
++        auto put = [&](const void * p, size_t n) { ofs.write((const char *) p, n); };
++        const uint32_t magic    = SNAP_META_MAGIC;
++        const uint32_t version  = SNAP_META_VERSION;
 +        const uint64_t bytes    = e.bytes;
++        const uint64_t n_packed = packed.size();
 +        const uint32_t n_ckpt   = (uint32_t) e.ckpts.size();
-+        ofs.write((const char *) &magic,    sizeof(magic));
-+        ofs.write((const char *) &version,  sizeof(version));
-+        ofs.write((const char *) &e.t_used, sizeof(e.t_used));
-+        ofs.write((const char *) &bytes,    sizeof(bytes));
-+        ofs.write((const char *) &n_packed, sizeof(n_packed));
-+        ofs.write(packed.data(), packed.size());
-+        ofs.write((const char *) &n_ckpt,   sizeof(n_ckpt));
-+        ofs.write((const char *) e.ckpts.data(), e.ckpts.size() * sizeof(int64_t));
++        put(&magic, sizeof(magic));
++        put(&version, sizeof(version));
++        put(&e.t_used, sizeof(e.t_used));
++        put(&bytes, sizeof(bytes));
++        put(&n_packed, sizeof(n_packed));
++        put(packed.data(), packed.size());
++        put(&n_ckpt, sizeof(n_ckpt));
++        for (const auto & ckpt : e.ckpts) {
++            const std::string name   = snap_basename(*ckpt->file_tgt);
++            const uint32_t    n_name = (uint32_t) name.size();
++            const uint64_t    n_spec = ckpt->data_spec.size();
++            put(&ckpt->n_tokens, sizeof(ckpt->n_tokens));
++            put(&ckpt->pos_min, sizeof(ckpt->pos_min));
++            put(&ckpt->pos_max, sizeof(ckpt->pos_max));
++            put(&n_name, sizeof(n_name));
++            put(name.data(), name.size());
++            put(&n_spec, sizeof(n_spec));
++            put(ckpt->data_spec.data(), ckpt->data_spec.size());
++        }
 +        ofs.flush();
 +        return (bool) ofs;
 +    }
 +
-+    bool snap_read_meta(const std::string & path, snap_entry & e) const {
++    // checkpoints already read at startup, by file: snapshots that share one share the object (and its file's owner)
++    bool snap_read_meta(const std::string & path, snap_entry & e, std::map<std::string, std::shared_ptr<const common_prompt_checkpoint>> & seen) const {
 +        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
 +        if (!ifs) {
 +            return false;
 +        }
 +        const uint64_t file_size = (uint64_t) ifs.tellg();
 +        ifs.seekg(0);
++        auto get = [&](void * p, size_t n) { return (bool) ifs.read((char *) p, n); };
 +        uint32_t magic = 0, version = 0, n_ckpt = 0;
 +        uint64_t bytes = 0, n_packed = 0;
-+        if (!ifs.read((char *) &magic, sizeof(magic)) || magic != SNAP_META_MAGIC ||
-+            !ifs.read((char *) &version, sizeof(version)) || version != SNAP_META_VERSION ||
-+            !ifs.read((char *) &e.t_used, sizeof(e.t_used)) ||
-+            !ifs.read((char *) &bytes, sizeof(bytes)) ||
-+            !ifs.read((char *) &n_packed, sizeof(n_packed)) ||
-+            n_packed > file_size || n_packed % sizeof(llama_token) != 0) {
++        if (!get(&magic, sizeof(magic)) || magic != SNAP_META_MAGIC ||
++            !get(&version, sizeof(version)) || version != SNAP_META_VERSION ||
++            !get(&e.t_used, sizeof(e.t_used)) || !get(&bytes, sizeof(bytes)) ||
++            !get(&n_packed, sizeof(n_packed)) || n_packed > file_size || n_packed % sizeof(llama_token) != 0) {
 +            return false;
 +        }
 +        llama_tokens packed(n_packed / sizeof(llama_token));
-+        if (!ifs.read((char *) packed.data(), n_packed) ||
-+            !ifs.read((char *) &n_ckpt, sizeof(n_ckpt)) ||
-+            (uint64_t) n_ckpt * sizeof(int64_t) > file_size) {
++        if (!get(packed.data(), n_packed) || !get(&n_ckpt, sizeof(n_ckpt)) || n_ckpt > file_size) {
 +            return false;
 +        }
-+        e.ckpts.resize(n_ckpt);
-+        if (n_ckpt > 0 && !ifs.read((char *) e.ckpts.data(), n_ckpt * sizeof(int64_t))) {
-+            return false;
++        for (uint32_t i = 0; i < n_ckpt; ++i) {
++            auto ckpt = std::make_shared<common_prompt_checkpoint>();
++            uint32_t n_name = 0;
++            uint64_t n_spec = 0;
++            if (!get(&ckpt->n_tokens, sizeof(ckpt->n_tokens)) || !get(&ckpt->pos_min, sizeof(ckpt->pos_min)) ||
++                !get(&ckpt->pos_max, sizeof(ckpt->pos_max)) || !get(&n_name, sizeof(n_name)) || n_name == 0 || n_name > 255) {
++                return false;
++            }
++            std::string name(n_name, '\0');
++            if (!get(name.data(), n_name) || !get(&n_spec, sizeof(n_spec)) || n_spec > file_size) {
++                return false;
++            }
++            ckpt->data_spec.resize(n_spec);
++            if (n_spec > 0 && !get(ckpt->data_spec.data(), n_spec)) {
++                return false;
++            }
++            const std::string ckpt_path = snap_ckpt_dir + "/" + name;
++            auto it = seen.find(ckpt_path);
++            if (it != seen.end()) {
++                e.ckpts.push_back(it->second);
++                continue;
++            }
++            std::error_code ec;
++            if (!std::filesystem::exists(ckpt_path, ec)) {
++                return false;
++            }
++            ckpt->id_task  = -1; // not created by a task - marks a checkpoint restored from a file
++            ckpt->file_tgt = snap_ckpt_holder(ckpt_path);
++            seen[ckpt_path] = ckpt;
++            e.ckpts.push_back(std::move(ckpt));
 +        }
 +        try {
 +            e.tokens = server_tokens::deserialize(packed, mctx != nullptr);
@@ -272,8 +520,8 @@ index 5fddbbf..0c95f86 100644
 +        if (dir == nullptr || *dir == '\0') {
 +            return;
 +        }
-+        if (!params_base.lora_adapters.empty()) {
-+            SRV_WRN("%s", "snapshots: disabled, slot files do not store the lora config\n");
++        if (!params_base.lora_adapters.empty() || ctx_dft != nullptr) {
++            SRV_WRN("%s", "snapshots: disabled, not made for lora adapters or a draft model\n");
 +            return;
 +        }
 +        auto env_i64 = [](const char * name, int64_t def) {
@@ -285,52 +533,73 @@ index 5fddbbf..0c95f86 100644
 +        snap_max   = (size_t) std::max<int64_t>(1, env_i64("LLAMA_SERVER_SNAPSHOT_MAX", (int64_t) snap_max));
 +
 +        std::error_code ec;
-+        std::filesystem::create_directories(dir, ec);
++        const std::string ckpt_dir = std::string(dir) + "/ckpt";
++        std::filesystem::create_directories(ckpt_dir, ec);
 +        if (ec) {
-+            SRV_WRN("snapshots: disabled, cannot create '%s': %s\n", dir, ec.message().c_str());
++            SRV_WRN("snapshots: disabled, cannot create '%s': %s\n", ckpt_dir.c_str(), ec.message().c_str());
 +            return;
 +        }
-+        snap_dir = dir;
++        snap_dir      = dir;
++        snap_ckpt_dir = ckpt_dir;
 +
-+        // index the snapshots; partial writes (.tmp) and files without their pair are removed
-+        std::vector<std::string> files;
-+        for (const auto & de : std::filesystem::directory_iterator(snap_dir, ec)) {
-+            files.push_back(de.path().string());
-+        }
-+        auto has_suffix = [](const std::string & f, const char * suffix) {
-+            const size_t n = strlen(suffix);
-+            return f.size() >= n && f.compare(f.size() - n, n, suffix) == 0;
++        // index the snapshots; partial writes (.tmp), files without their pair, and checkpoint files no
++        // snapshot uses (the slots' own, from the last run) are removed
++        auto list = [](const std::string & d) {
++            std::vector<std::string> res;
++            std::error_code ec2;
++            for (const auto & de : std::filesystem::directory_iterator(d, ec2)) {
++                if (de.is_regular_file(ec2)) {
++                    res.push_back(de.path().string());
++                }
++            }
++            return res;
 +        };
 +        auto exists = [](const std::string & f) {
 +            std::error_code ec2;
 +            return std::filesystem::exists(f, ec2);
 +        };
-+        for (const auto & f : files) {
-+            if (has_suffix(f, ".tmp")) {
++        std::map<std::string, std::shared_ptr<const common_prompt_checkpoint>> seen;
++        for (const auto & f : list(snap_dir)) {
++            if (snap_has_suffix(f, ".tmp")) {
 +                snap_remove(f);
-+            } else if (has_suffix(f, ".snap.meta")) {
++            } else if (snap_has_suffix(f, ".snap.meta")) {
 +                const std::string path = f.substr(0, f.size() - strlen(".meta"));
 +                snap_entry e;
 +                e.path = path;
-+                if (!exists(path) || !snap_read_meta(f, e)) {
++                if (!exists(path) || !snap_read_meta(f, e, seen)) {
 +                    SRV_WRN("snapshots: dropping unreadable '%s'\n", path.c_str());
 +                    snap_remove(f);
 +                    snap_remove(path);
 +                    continue;
 +                }
 +                snaps.push_back(std::move(e));
-+            } else if (has_suffix(f, ".snap") && !exists(f + ".meta")) {
++            } else if (snap_has_suffix(f, ".snap") && !exists(f + ".meta")) {
 +                snap_remove(f);
 +            }
 +        }
 +        snap_trim(-1);
++        size_t n_ckpt_files = 0;
++        for (const auto & f : list(snap_ckpt_dir)) {
++            if (seen.count(f) == 0) {
++                snap_remove(f);
++            } else {
++                n_ckpt_files++;
++            }
++        }
++        seen.clear();
 +
-+        SRV_INF("snapshots: %zu in '%s' (every %" PRId64 " new tokens, at least %" PRId64 " tokens, keep %zu)\n",
-+                snaps.size(), snap_dir.c_str(), snap_every, snap_min, snap_max);
++        SRV_INF("snapshots: %zu in '%s', %zu checkpoint files (written every %" PRId64 " new tokens, from %" PRId64 " tokens, %zu kept; checkpoints on storage)\n",
++                snaps.size(), snap_dir.c_str(), n_ckpt_files, snap_every, snap_min, snap_max);
 +        for (const auto & e : snaps) {
 +            SRV_INF("snapshots:  - %zu tokens, %zu checkpoints, %.1f MiB, '%s'\n",
 +                    e.tokens.size(), e.ckpts.size(), (double) e.bytes / 1024 / 1024, e.path.c_str());
 +        }
++    }
++
++    void snap_drop(size_t i) {
++        snap_remove(snaps[i].path + ".meta");
++        snap_remove(snaps[i].path);
++        snaps.erase(snaps.begin() + i); // its checkpoint files go with their last holder
 +    }
 +
 +    // drop the least recently used snapshots beyond snap_max, never i_keep
@@ -346,9 +615,7 @@ index 5fddbbf..0c95f86 100644
 +                break;
 +            }
 +            SRV_INF("snapshots: dropping the least recently used, %zu tokens, '%s'\n", snaps[i_old].tokens.size(), snaps[i_old].path.c_str());
-+            snap_remove(snaps[i_old].path + ".meta");
-+            snap_remove(snaps[i_old].path);
-+            snaps.erase(snaps.begin() + i_old);
++            snap_drop(i_old);
 +            if (i_keep > i_old) {
 +                --i_keep;
 +            }
@@ -360,24 +627,42 @@ index 5fddbbf..0c95f86 100644
 +        const int64_t t_start = ggml_time_us();
 +
 +        snap_entry e;
-+        e.path   = snap_dir + "/" + string_format("%" PRId64 "-%" PRIu64 ".snap", snap_now_ms(), ++snap_seq);
++        e.path   = snap_dir + "/" + snap_new_name(".snap");
 +        e.tokens = slot.prompt.tokens.clone();
-+        e.ckpts  = snap_ckpts(slot.prompt);
 +        e.t_used = snap_now_ms();
++        for (const auto & ckpt : slot.prompt.checkpoints) {
++            if (ckpt->file_tgt && ckpt->data_tgt.empty()) {
++                e.ckpts.push_back(ckpt);
++            }
++        }
 +
 +        const std::string tmp      = e.path + ".tmp";
 +        const std::string meta_tmp = e.path + ".meta.tmp";
 +
 +        std::string err;
-+        error_type err_type = ERROR_TYPE_SERVER;
-+        std::error_code ec;
-+        bool ok = slot_save_file(slot, tmp, e.bytes, err, err_type);
++        bool ok = true;
++        std::vector<char> packed;
++        try {
++            packed = slot.prompt.tokens.serialize();
++        } catch (const std::exception & ex) {
++            ok  = false;
++            err = ex.what();
++        }
++        if (ok) {
++            e.bytes = llama_state_seq_save_file(ctx_tgt, tmp.c_str(), slot.id,
++                reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
++            if (e.bytes == 0) {
++                ok  = false;
++                err = "cannot write the state";
++            }
++        }
 +        if (ok && !snap_write_meta(meta_tmp, e)) {
 +            ok  = false;
 +            err = "cannot write the index";
 +        }
 +        if (ok) {
-+            // the index is renamed last, a slot file without one is a partial write
++            // the index is renamed last, a state without one is a partial write
++            std::error_code ec;
 +            std::filesystem::rename(tmp, e.path, ec);
 +            if (!ec) {
 +                std::filesystem::rename(meta_tmp, e.path + ".meta", ec);
@@ -395,8 +680,9 @@ index 5fddbbf..0c95f86 100644
 +            return false;
 +        }
 +
-+        SLT_INF(slot, "snapshots: wrote %zu tokens, %zu checkpoints, %.1f MiB in %.0f ms (%s) to '%s'\n",
-+                e.tokens.size(), e.ckpts.size(), (double) e.bytes / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0, reason, e.path.c_str());
++        SLT_INF(slot, "snapshots: wrote %zu tokens, %.1f MiB, %zu checkpoints (of %zu) in %.0f ms (%s) to '%s'\n",
++                e.tokens.size(), (double) e.bytes / 1024 / 1024, e.ckpts.size(), slot.prompt.checkpoints.size(),
++                (ggml_time_us() - t_start) / 1000.0, reason, e.path.c_str());
 +
 +        int i_new = 0;
 +        if (i_old >= 0) {
@@ -434,20 +720,29 @@ index 5fddbbf..0c95f86 100644
 +        }
 +    }
 +
-+    bool snap_enabled() const {
-+        return !snap_dir.empty();
-+    }
-+
-+    // when the slots are idle, and before the server sleeps
-+    void snap_slots(bool on_sleep) {
++    // when the slots are idle, and before the server sleeps or stops (final: any new token is written)
++    void snap_slots(bool final, const char * reason) {
 +        if (!snap_enabled()) {
 +            return;
 +        }
 +        for (auto & slot : slots) {
 +            if (!slot.is_processing()) {
-+                snap_save_if_new(slot, on_sleep ? 1 : std::max<int64_t>(1, snap_every), on_sleep ? "sleep" : "idle");
++                snap_save_if_new(slot, final ? 1 : std::max<int64_t>(1, snap_every), reason);
 +            }
 +        }
++    }
++
++    int snap_best(const server_tokens & prompt, int64_t & u_best) const {
++        int i_best = -1;
++        u_best = 0;
++        for (size_t i = 0; i < snaps.size(); ++i) {
++            const int64_t u = snap_usable(snaps[i].tokens, snap_ckpt_pos(snaps[i].ckpts), prompt);
++            if (u > u_best) {
++                u_best = u;
++                i_best = (int) i;
++            }
++        }
++        return i_best;
 +    }
 +
 +    // before a task starts on a slot: keep the slot's conversation if the task replaces it,
@@ -457,17 +752,10 @@ index 5fddbbf..0c95f86 100644
 +            return;
 +        }
 +
-+        const int64_t u_slot = snap_usable(slot.prompt.tokens, snap_ckpts(slot.prompt), task.tokens);
++        const int64_t u_slot = snap_usable(slot.prompt.tokens, snap_ckpt_pos(slot.prompt.checkpoints), task.tokens);
 +
-+        int     i_best = -1;
 +        int64_t u_best = 0;
-+        for (size_t i = 0; i < snaps.size(); ++i) {
-+            const int64_t u = snap_usable(snaps[i].tokens, snaps[i].ckpts, task.tokens);
-+            if (u > u_best) {
-+                u_best = u;
-+                i_best = (int) i;
-+            }
-+        }
++        int     i_best = snap_best(task.tokens, u_best);
 +
 +        const bool load = i_best >= 0 && u_best > u_slot + 256;
 +
@@ -475,16 +763,8 @@ index 5fddbbf..0c95f86 100644
 +        if (!slot.prompt.tokens.empty() && (load || !snap_same(slot.prompt.tokens.size(), slot.prompt.tokens.get_common_prefix(task.tokens)))) {
 +            snap_save_if_new(slot, 256, "switch");
 +            if (load) {
-+                // the save may have replaced or dropped entries, find the best one again
-+                i_best = -1;
-+                u_best = 0;
-+                for (size_t i = 0; i < snaps.size(); ++i) {
-+                    const int64_t u = snap_usable(snaps[i].tokens, snaps[i].ckpts, task.tokens);
-+                    if (u > u_best) {
-+                        u_best = u;
-+                        i_best = (int) i;
-+                    }
-+                }
++                // the save may have replaced or dropped entries
++                i_best = snap_best(task.tokens, u_best);
 +            }
 +        }
 +
@@ -495,26 +775,28 @@ index 5fddbbf..0c95f86 100644
 +        auto & e = snaps[i_best];
 +
 +        const int64_t t_start = ggml_time_us();
-+        size_t n_bytes = 0;
++        size_t nread = 0;
 +        std::string err;
-+        if (!slot_load_file(slot, e.path, n_bytes, err)) {
++        if (!slot_load_state(slot, e.path, nread, err)) {
 +            SLT_WRN(slot, "snapshots: cannot read '%s', dropped: %s\n", e.path.c_str(), err.c_str());
-+            snap_remove(e.path + ".meta");
-+            snap_remove(e.path);
-+            snaps.erase(snaps.begin() + i_best);
++            snap_drop(i_best);
 +            return;
++        }
++        slot.prompt.checkpoints.assign(e.ckpts.begin(), e.ckpts.end());
++        while (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
++            slot.prompt.checkpoints.pop_front();
 +        }
 +        e.t_used = snap_now_ms();
 +
-+        SLT_INF(slot, "snapshots: read %zu tokens, %zu checkpoints, %.1f MiB in %.0f ms from '%s' (prompt %zu tokens, reuses %" PRId64 " instead of %" PRId64 ")\n",
-+                slot.prompt.tokens.size(), slot.prompt.checkpoints.size(), (double) n_bytes / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0,
++        SLT_INF(slot, "snapshots: read %zu tokens, %.1f MiB, %zu checkpoints in %.0f ms from '%s' (prompt %zu tokens, reuses %" PRId64 " instead of %" PRId64 ")\n",
++                slot.prompt.tokens.size(), (double) nread / 1024 / 1024, slot.prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0,
 +                e.path.c_str(), task.tokens.size(), u_best, u_slot);
 +    }
 +
      // returns false to decline the task, it is offered again after the decode is done
      bool process_single_task(server_task && task, bool is_yielding) {
          // while yielding, an encode / decode is running and only reading the server state is safe
-@@ -3088,6 +3572,10 @@ private:
+@@ -3088,6 +3739,10 @@ private:
                          update_prompt_cache(*slot, task);
                      }
  
@@ -525,7 +807,7 @@ index 5fddbbf..0c95f86 100644
                      if (task.is_parent()) {
                          if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
                              SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
-@@ -3245,32 +3733,11 @@ private:
+@@ -3245,32 +3900,11 @@ private:
                      std::string filename = task.slot_action.filename;
                      std::string filepath = task.slot_action.filepath;
  
@@ -563,7 +845,7 @@ index 5fddbbf..0c95f86 100644
                          break;
                      }
  
-@@ -3283,7 +3750,7 @@ private:
+@@ -3283,7 +3917,7 @@ private:
                      res->filename = filename;
                      res->is_save  = true;
                      res->n_tokens = slot->prompt.tokens.size();
@@ -572,7 +854,7 @@ index 5fddbbf..0c95f86 100644
                      res->t_ms     = t_save_ms;
                      queue_results.send(std::move(res));
                  } break;
-@@ -3307,42 +3774,13 @@ private:
+@@ -3307,42 +3941,13 @@ private:
                      std::string filename = task.slot_action.filename;
                      std::string filepath = task.slot_action.filepath;
  
@@ -619,7 +901,7 @@ index 5fddbbf..0c95f86 100644
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
  
-@@ -3352,7 +3790,7 @@ private:
+@@ -3352,7 +3957,7 @@ private:
                      res->filename = filename;
                      res->is_save  = false;
                      res->n_tokens = slot->prompt.tokens.size();
@@ -628,11 +910,11 @@ index 5fddbbf..0c95f86 100644
                      res->t_ms     = t_restore_ms;
                      queue_results.send(std::move(res));
                  } break;
-@@ -3591,6 +4029,8 @@ private:
+@@ -3591,6 +4196,8 @@ private:
  
                  metrics_flush_idle();
  
-+                snap_slots(/* on_sleep = */ false);
++                snap_slots(/* final = */ false, "idle");
 +
                  return; // skip further processing
  
