@@ -36,7 +36,8 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
   stop, or Android killing it for memory.
   - Checkpoints: each one's target state (~63 MB for Qwen4-35B-A3B's recurrent layers) is written to
     `<dir>/ckpt/` as it is made and freed from memory; only its positions stay. It is read back when a
-    prompt rolls back to it. Same checkpoint rules as upstream (every `--checkpoint-min-step` tokens,
+    prompt rolls back to it; if its file is gone or short, the prompt is read again (upstream aborts,
+    for a checkpoint in memory can't fail). Same checkpoint rules as upstream (every `--checkpoint-min-step` tokens,
     the last user message, near the prompt's end). `common_prompt_checkpoint` gains an optional
     `file_tgt` that `load_tgt` reads from; the `/slots` save writes such checkpoints out in full.
   - Snapshots: the slot's tokens and llama state (`llama_state_seq_save_file`) plus an index of its
@@ -61,5 +62,11 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     written; a whole one is kept for a later run, and the next best is tried.
   - A snapshot replaces the earlier one of the same conversation: the tokens it shares with it reach
     all but the last answer (at most max(4096, 10 %) tokens short; a chat template may drop the
-    reasoning from the history). Writes go to `.tmp` names and are renamed, the index last.
+    reasoning from the history). Writes go to `.tmp` names, are flushed to storage (`fsync`) and
+    renamed, the index last, before the earlier snapshot is removed.
+  - Each index names the model its state was computed with: the model files' names, sizes and
+    modification times and what llama.cpp loaded from them. At startup, an index of another model, a
+    state file not of the size written, or a checkpoint name that is not a file in `ckpt/` drops
+    the snapshot; a model file replaced while the server sleeps drops them all at the wake. (Index
+    format 3: the snapshots of builds before it are dropped once, at the first start.)
   - The slot save and restore tasks now share `slot_save_file`/`slot_load_file` with the snapshots.
