@@ -28,7 +28,10 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     memory heuristic would leave it off; with `LLAMA_MOE_CACHE_DIRECT_IO=0`, or no reader, the log says
     the file is not used); `LLAMA_MOE_CACHE_TILES_BUILD=1` writes the file
     once when it is missing or stale (each expert read raw with direct I/O, tiled by the backend's own
-    repack, 4 KiB-aligned per expert). The file is checked at every load: its header must match the
+    repack, 4 KiB-aligned per expert). Before a build the stale file is removed, the free space is
+    checked (the file and 2 GiB to spare) and reserved with `fallocate`, so a shortage costs nothing,
+    at this load or the next; one build at a time (its `.tmp` is locked), and a killed build's `.tmp`
+    is removed at the next load. The file is checked at every load: its header must match the
     model's expert tensors and the backend's layout version, and the first expert of each tensor must
     equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
     backend side is four `get_proc_address` functions (`ggml_backend_pretile_version`,
