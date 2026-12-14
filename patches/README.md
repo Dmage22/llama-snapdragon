@@ -47,12 +47,18 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     prompt tokens or more, before it generates (a crash or kill during the answer does not cost that
     read again); before the server sleeps or stops, with any new tokens; and before another
     conversation takes the slot over. Slots under
-    `LLAMA_SERVER_SNAPSHOT_MIN` tokens (default 4096) are not written; `LLAMA_SERVER_SNAPSHOT_MAX`
-    are kept (default 4), the least recently used go first. Not made for lora adapters or a draft model.
+    `LLAMA_SERVER_SNAPSHOT_MIN` tokens (default 4096) are not written, nor an empty one;
+    `LLAMA_SERVER_SNAPSHOT_MAX` are kept (default 4), the least recently used go first. A value of
+    these three that is not a whole number >= 0 keeps the default, with a warning. Not made for lora
+    adapters or a draft model.
   - A new task starts from the snapshot that saves it the most prompt processing when that beats what
     the slot holds by more than 256 tokens: all of a snapshot whose tokens are the prompt's prefix,
     otherwise (a state that cannot be rolled back) its last checkpoint inside the shared prefix, so a
-    new session reuses another's opening through the checkpoint at its first user message.
+    new session reuses another's opening through the checkpoint at its first user message. Only
+    snapshots that fit the slot's context are chosen (one written at a larger context waits for it),
+    and the slot's own conversation, saved before the switch, never evicts the one about to be
+    loaded. A snapshot that fails to load is deleted only when its state file is not the size
+    written; a whole one is kept for a later run, and the next best is tried.
   - A snapshot replaces the earlier one of the same conversation: the tokens it shares with it reach
     all but the last answer (at most max(4096, 10 %) tokens short; a chat template may drop the
     reasoning from the history). Writes go to `.tmp` names and are renamed, the index last.

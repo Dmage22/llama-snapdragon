@@ -91,20 +91,22 @@ index 84b507d..8c9bf77 100644
  
      bool empty() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..d90caaa 100644
+index 5fddbbf..bb8d70b 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -35,6 +35,9 @@
+@@ -35,6 +35,11 @@
  #include <random>
  #include <utility>
  #include <fstream>
 +#include <chrono>
 +#include <cstring>
++#include <cerrno>
++#include <cstdlib>
 +#include <map>
  
  // fix problem with std::min and std::max
  #if defined(_WIN32)
-@@ -1091,6 +1094,11 @@ public:
+@@ -1091,6 +1096,11 @@ public:
      }
  
      ~server_context_impl() {
@@ -116,7 +118,7 @@ index 5fddbbf..d90caaa 100644
          if (!sleeping) {
              // destroy() is already called when entering sleeping state
              // we don't call it again here to avoid double free
-@@ -1196,6 +1204,7 @@ private:
+@@ -1196,6 +1206,7 @@ private:
                  // note: for sleeping == false, event is emitted by load_model()
              }
              SRV_INF("%s", "server is entering sleeping state\n");
@@ -124,7 +126,7 @@ index 5fddbbf..d90caaa 100644
              destroy();
          } else {
              SRV_INF("%s", "server is exiting sleeping state\n");
-@@ -1691,6 +1700,8 @@ private:
+@@ -1691,6 +1702,8 @@ private:
  
          GGML_ASSERT(!sleeping);
  
@@ -133,7 +135,7 @@ index 5fddbbf..d90caaa 100644
          // wiring up server queues
          queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
              return process_single_task(std::move(task), is_yielding);
-@@ -2793,6 +2804,9 @@ private:
+@@ -2793,6 +2806,9 @@ private:
          // stash the draft's speculative state with the checkpoint
          common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
  
@@ -143,7 +145,7 @@ index 5fddbbf..d90caaa 100644
          slot.prompt.checkpoints.push_back(std::move(ckpt));
  
          SLT_TRC(slot,
-@@ -2861,7 +2875,17 @@ private:
+@@ -2861,7 +2877,17 @@ private:
              ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
              ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
              ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
@@ -162,7 +164,7 @@ index 5fddbbf..d90caaa 100644
              ckpt_write_buf(ofs, cur.data_dft,  n_written);
              ckpt_write_buf(ofs, cur.data_spec, n_written);
          }
-@@ -3016,6 +3040,635 @@ private:
+@@ -3016,6 +3042,673 @@ private:
          return n_read;
      }
  
@@ -281,6 +283,7 @@ index 5fddbbf..d90caaa 100644
 +        std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
 +        int64_t       t_used = 0;
 +        size_t        bytes  = 0;
++        bool          failed = false; // could not be loaded in this run (kept: another run may load it)
 +    };
 +
 +    std::string             snap_dir;
@@ -515,6 +518,22 @@ index 5fddbbf..d90caaa 100644
 +        return !e.tokens.empty();
 +    }
 +
++    // a value that is not a whole number >= 0 keeps the default, with a word (atoll read junk and negatives as 0)
++    static int64_t snap_env_i64(const char * name, int64_t def) {
++        const char * v = getenv(name);
++        if (v == nullptr || *v == '\0') {
++            return def;
++        }
++        char * end = nullptr;
++        errno = 0;
++        const long long n = strtoll(v, &end, 10);
++        if (errno != 0 || end == v || *end != '\0' || n < 0) {
++            SRV_WRN("snapshots: %s=%s is not a whole number >= 0, using %" PRId64 "\n", name, v, def);
++            return def;
++        }
++        return (int64_t) n;
++    }
++
 +    void snap_init() {
 +        const char * dir = getenv("LLAMA_SERVER_SNAPSHOT_DIR");
 +        if (dir == nullptr || *dir == '\0') {
@@ -524,13 +543,9 @@ index 5fddbbf..d90caaa 100644
 +            SRV_WRN("%s", "snapshots: disabled, not made for lora adapters or a draft model\n");
 +            return;
 +        }
-+        auto env_i64 = [](const char * name, int64_t def) {
-+            const char * v = getenv(name);
-+            return v != nullptr && *v != '\0' ? std::max<int64_t>(0, atoll(v)) : def;
-+        };
-+        snap_every = env_i64("LLAMA_SERVER_SNAPSHOT_TOKENS", snap_every);
-+        snap_min   = env_i64("LLAMA_SERVER_SNAPSHOT_MIN",    snap_min);
-+        snap_max   = (size_t) std::max<int64_t>(1, env_i64("LLAMA_SERVER_SNAPSHOT_MAX", (int64_t) snap_max));
++        snap_every = snap_env_i64("LLAMA_SERVER_SNAPSHOT_TOKENS", snap_every);
++        snap_min   = snap_env_i64("LLAMA_SERVER_SNAPSHOT_MIN",    snap_min);
++        snap_max   = (size_t) std::max<int64_t>(1, snap_env_i64("LLAMA_SERVER_SNAPSHOT_MAX", (int64_t) snap_max));
 +
 +        std::error_code ec;
 +        const std::string ckpt_dir = std::string(dir) + "/ckpt";
@@ -702,7 +717,8 @@ index 5fddbbf..d90caaa 100644
 +
 +    // write the slot if it holds tokens its snapshot lacks: at least min_new of them, or any if its conversation has none
 +    void snap_save_if_new(const server_slot & slot, int64_t min_new, const char * reason) {
-+        if (!snap_enabled() || (int64_t) slot.prompt.tokens.size() < snap_min) {
++        // an empty slot is never a conversation, whatever LLAMA_SERVER_SNAPSHOT_MIN says
++        if (!snap_enabled() || slot.prompt.tokens.empty() || (int64_t) slot.prompt.tokens.size() < snap_min) {
 +            return;
 +        }
 +        // a failed write is not retried until the slot changes
@@ -734,10 +750,14 @@ index 5fddbbf..d90caaa 100644
 +        }
 +    }
 +
-+    int snap_best(const server_tokens & prompt, int64_t & u_best) const {
++    // the snapshot that saves the prompt the most, of those a slot of n_ctx can load
++    int snap_best(const server_tokens & prompt, int64_t n_ctx, int64_t & u_best) const {
 +        int i_best = -1;
 +        u_best = 0;
 +        for (size_t i = 0; i < snaps.size(); ++i) {
++            if (snaps[i].failed || (int64_t) snaps[i].tokens.size() > n_ctx) {
++                continue;
++            }
 +            const int64_t u = snap_usable(snaps[i].tokens, snap_ckpt_pos(snaps[i].ckpts), prompt);
 +            if (u > u_best) {
 +                u_best = u;
@@ -747,6 +767,13 @@ index 5fddbbf..d90caaa 100644
 +        return i_best;
 +    }
 +
++    // whether a snapshot's state file is the one its index describes (present, of the size written)
++    static bool snap_state_ok(const snap_entry & e) {
++        std::error_code ec;
++        const auto size = std::filesystem::file_size(e.path, ec);
++        return !ec && (size_t) size == e.bytes;
++    }
++
 +    // before a task starts on a slot: keep the slot's conversation if the task replaces it,
 +    // and start from a snapshot when it saves more prompt processing than the slot
 +    void snap_before_launch(server_slot & slot, const server_task & task) {
@@ -754,51 +781,64 @@ index 5fddbbf..d90caaa 100644
 +            return;
 +        }
 +
-+        const int64_t u_slot = snap_usable(slot.prompt.tokens, snap_ckpt_pos(slot.prompt.checkpoints), task.tokens);
++        int64_t u_slot = snap_usable(slot.prompt.tokens, snap_ckpt_pos(slot.prompt.checkpoints), task.tokens);
 +
 +        int64_t u_best = 0;
-+        int     i_best = snap_best(task.tokens, u_best);
++        int     i_best = snap_best(task.tokens, slot.n_ctx, u_best);
 +
 +        const bool load = i_best >= 0 && u_best > u_slot + 256;
 +
 +        // another conversation takes the slot over: keep what this one has
 +        if (!slot.prompt.tokens.empty() && (load || !snap_same(slot.prompt.tokens.size(), slot.prompt.tokens.get_common_prefix(task.tokens)))) {
++            if (load) {
++                // the snapshot about to be loaded is in use: the save's trim must not take it as the least recently used
++                snaps[i_best].t_used = snap_now_ms();
++            }
 +            snap_save_if_new(slot, 256, "switch");
 +            if (load) {
 +                // the save may have replaced or dropped entries
-+                i_best = snap_best(task.tokens, u_best);
++                i_best = snap_best(task.tokens, slot.n_ctx, u_best);
 +            }
 +        }
 +
-+        if (!load || i_best < 0 || u_best <= u_slot + 256) {
++        // a snapshot that fails to load is dropped only when its file is bad; one that is whole but does not load
++        // here (another KV cache type, say) is kept for a later run, and the next best is tried
++        while (load && i_best >= 0 && u_best > u_slot + 256) {
++            auto & e = snaps[i_best];
++
++            const int64_t t_start = ggml_time_us();
++            size_t nread = 0;
++            std::string err;
++            if (!slot_load_state(slot, e.path, nread, err)) {
++                // the slot was cleared, nothing of it is usable now
++                u_slot = 0;
++                if (!snap_state_ok(e)) {
++                    SLT_WRN(slot, "snapshots: cannot read '%s', dropped: %s\n", e.path.c_str(), err.c_str());
++                    snap_drop(i_best);
++                } else {
++                    SLT_WRN(slot, "snapshots: cannot load '%s' in this run, kept: %s\n", e.path.c_str(), err.c_str());
++                    e.failed = true;
++                }
++                i_best = snap_best(task.tokens, slot.n_ctx, u_best);
++                continue;
++            }
++            slot.prompt.checkpoints.assign(e.ckpts.begin(), e.ckpts.end());
++            while (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
++                slot.prompt.checkpoints.pop_front();
++            }
++            e.t_used = snap_now_ms();
++
++            SLT_INF(slot, "snapshots: read %zu tokens, %.1f MiB, %zu checkpoints in %.0f ms from '%s' (prompt %zu tokens, reuses %" PRId64 " instead of %" PRId64 ")\n",
++                    slot.prompt.tokens.size(), (double) nread / 1024 / 1024, slot.prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0,
++                    e.path.c_str(), task.tokens.size(), u_best, u_slot);
 +            return;
 +        }
-+
-+        auto & e = snaps[i_best];
-+
-+        const int64_t t_start = ggml_time_us();
-+        size_t nread = 0;
-+        std::string err;
-+        if (!slot_load_state(slot, e.path, nread, err)) {
-+            SLT_WRN(slot, "snapshots: cannot read '%s', dropped: %s\n", e.path.c_str(), err.c_str());
-+            snap_drop(i_best);
-+            return;
-+        }
-+        slot.prompt.checkpoints.assign(e.ckpts.begin(), e.ckpts.end());
-+        while (slot.prompt.checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-+            slot.prompt.checkpoints.pop_front();
-+        }
-+        e.t_used = snap_now_ms();
-+
-+        SLT_INF(slot, "snapshots: read %zu tokens, %.1f MiB, %zu checkpoints in %.0f ms from '%s' (prompt %zu tokens, reuses %" PRId64 " instead of %" PRId64 ")\n",
-+                slot.prompt.tokens.size(), (double) nread / 1024 / 1024, slot.prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0,
-+                e.path.c_str(), task.tokens.size(), u_best, u_slot);
 +    }
 +
      // returns false to decline the task, it is offered again after the decode is done
      bool process_single_task(server_task && task, bool is_yielding) {
          // while yielding, an encode / decode is running and only reading the server state is safe
-@@ -3088,6 +3741,10 @@ private:
+@@ -3088,6 +3781,10 @@ private:
                          update_prompt_cache(*slot, task);
                      }
  
@@ -809,7 +849,7 @@ index 5fddbbf..d90caaa 100644
                      if (task.is_parent()) {
                          if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
                              SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
-@@ -3245,32 +3902,11 @@ private:
+@@ -3245,32 +3942,11 @@ private:
                      std::string filename = task.slot_action.filename;
                      std::string filepath = task.slot_action.filepath;
  
@@ -847,7 +887,7 @@ index 5fddbbf..d90caaa 100644
                          break;
                      }
  
-@@ -3283,7 +3919,7 @@ private:
+@@ -3283,7 +3959,7 @@ private:
                      res->filename = filename;
                      res->is_save  = true;
                      res->n_tokens = slot->prompt.tokens.size();
@@ -856,7 +896,7 @@ index 5fddbbf..d90caaa 100644
                      res->t_ms     = t_save_ms;
                      queue_results.send(std::move(res));
                  } break;
-@@ -3307,42 +3943,13 @@ private:
+@@ -3307,42 +3983,13 @@ private:
                      std::string filename = task.slot_action.filename;
                      std::string filepath = task.slot_action.filepath;
  
@@ -903,7 +943,7 @@ index 5fddbbf..d90caaa 100644
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
  
-@@ -3352,7 +3959,7 @@ private:
+@@ -3352,7 +3999,7 @@ private:
                      res->filename = filename;
                      res->is_save  = false;
                      res->n_tokens = slot->prompt.tokens.size();
@@ -912,7 +952,7 @@ index 5fddbbf..d90caaa 100644
                      res->t_ms     = t_restore_ms;
                      queue_results.send(std::move(res));
                  } break;
-@@ -3591,6 +4198,8 @@ private:
+@@ -3591,6 +4238,8 @@ private:
  
                  metrics_flush_idle();
  
@@ -921,7 +961,7 @@ index 5fddbbf..d90caaa 100644
                  return; // skip further processing
  
              } else {
-@@ -4859,6 +5468,12 @@ private:
+@@ -4859,6 +5508,12 @@ private:
                  // prompt evaluated for next-token prediction
                  slot.state = SLOT_STATE_GENERATING;
  
