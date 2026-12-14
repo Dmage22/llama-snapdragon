@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660..15de62b 100644
+index 39d5660..2de5001 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -684,6 +684,139 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
@@ -167,7 +167,7 @@ index 39d5660..15de62b 100644
          return;
      }
      if (htp_tensor_is_stored_f16(tensor)) {
-@@ -2664,13 +2804,38 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+@@ -2664,13 +2804,23 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
  }
  
  static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
@@ -190,26 +190,11 @@ index 39d5660..15de62b 100644
 -    std::vector<uint8_t> raw(ggml_nbytes(tensor));
 -    memcpy(raw.data(), tensor->data, raw.size());
 -    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
-+    const int64_t n_slices = tensor->ne[2] * tensor->ne[3];
-+    if (n_slices > 1 && htp_repack_tiled_range_ok(tensor->type)) {
-+        // slice by slice (expert by expert) from the last, with a copy of one slice instead of the whole
-+        // tensor (a MoE cache bank is hundreds of MB): a tiled slice is at least as large as a raw one, so
-+        // tiled slice i only overlaps raw slices i and later, which are already copied by then
-+        const size_t slice = (size_t) tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-+        std::vector<uint8_t> raw(slice);
-+        for (int64_t i = n_slices - 1; i >= 0; --i) {
-+            memcpy(raw.data(), (const uint8_t *) tensor->data + i * slice, slice);
-+            htp_repack_tensor_tiled_range(tensor, raw.data(), i * slice, slice);
-+        }
-+    } else {
-+        std::vector<uint8_t> raw(ggml_nbytes(tensor));
-+        memcpy(raw.data(), tensor->data, raw.size());
-+        htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
-+    }
++    htp_repack_tensor_tiled_inplace(tensor);
      ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
  }
  
-@@ -2821,12 +2986,19 @@ struct ggml_hexagon_mem_ranges {
+@@ -2821,12 +2971,19 @@ struct ggml_hexagon_mem_ranges {
  
  static ggml_hexagon_mem_range ggml_hexagon_mem_range_from_tensor(const ggml_tensor * tensor, ggml_hexagon_mem_range_type pt) {
      const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
@@ -230,7 +215,7 @@ index 39d5660..15de62b 100644
              /*.pt =*/ pt,
          };
      } else {
-@@ -3042,6 +3214,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -3042,6 +3199,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -243,7 +228,7 @@ index 39d5660..15de62b 100644
      dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
  
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
-@@ -3572,6 +3750,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+@@ -3572,6 +3735,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
      if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
      }
@@ -340,10 +325,45 @@ index d0ea0dc..a5feb46 100644
                  }
                  if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
-index 5e1bd57..768cc7d 100644
+index 5e1bd57..2c34ad9 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp
 +++ b/ggml/src/ggml-hexagon/htp-repack.cpp
-@@ -755,9 +755,6 @@ static void unpack_f16_tiled_to_float(void * data, const ggml_tensor * t, size_t
+@@ -10,6 +10,7 @@
+ #include <cstring>
+ #include <initializer_list>
+ #include <thread>
++#include <vector>
+ 
+ #if defined(__ARM_NEON) || defined(__aarch64__)
+ #    include <arm_neon.h>
+@@ -624,9 +625,7 @@ static void repack_tiled_q8_0(void * data, const ggml_tensor * t, size_t offset,
+ // --- Float Types (F16, F32, BF16 -> f16_tiled HMX layout) ---
+ 
+ static void repack_q2_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+-    GGML_ASSERT(offset == 0);
+     GGML_ASSERT(t->ne[0] % 64 == 0);
+-    GGML_ASSERT(size == ggml_nbytes(t));
+ 
+     const block_q2_0 * src = (const block_q2_0 *) data;
+     const int64_t blocks_per_row = t->ne[0] / 64;
+@@ -634,8 +633,14 @@ static void repack_q2_0_tiled(ggml_tensor * t, const void * data, size_t offset,
+     const int64_t n_weight_tiles = blocks_per_row;
+     const size_t matrix_size = (size_t) n_col_tiles * n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
+ 
+-    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
+-        const block_q2_0 * src_slice = src + slice * t->ne[1] * blocks_per_row;
++    // a range of whole slices (experts): data holds the slices from offset on
++    const size_t slice_size = (size_t) t->ne[1] * blocks_per_row * sizeof(block_q2_0);
++    GGML_ASSERT(offset % slice_size == 0);
++    const int64_t start_slice = offset / slice_size;
++    const int64_t end_slice   = (std::min)((int64_t) ((offset + size + slice_size - 1) / slice_size), t->ne[2] * t->ne[3]);
++
++    for (int64_t slice = start_slice; slice < end_slice; ++slice) {
++        const block_q2_0 * src_slice = src + (slice - start_slice) * t->ne[1] * blocks_per_row;
+         uint8_t * dst_slice = (uint8_t *) t->data + slice * matrix_size;
+         const size_t ct_bytes = (size_t) n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
+ 
+@@ -755,9 +760,6 @@ static void unpack_f16_tiled_to_float(void * data, const ggml_tensor * t, size_t
  template <typename BlockT, typename PackKtFn>
  static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size_t offset, size_t size,
                                          size_t tile_size, PackKtFn && pack_kt) {
@@ -353,7 +373,7 @@ index 5e1bd57..768cc7d 100644
      const BlockT * src_matrix = (const BlockT *) data;
      const int64_t ne0 = t->ne[0];
      const int64_t ne1 = t->ne[1];
-@@ -770,8 +767,17 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
+@@ -770,8 +772,17 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
      const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
      const int64_t sb_per_row = ne0 / QK_K;
  
@@ -373,7 +393,34 @@ index 5e1bd57..768cc7d 100644
          uint8_t * matrix_dst     = (uint8_t *) t->data + slice_idx * matrix_size;
          const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
  
-@@ -1776,6 +1782,89 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
+@@ -1578,9 +1589,7 @@ static inline void unpack_nvfp4_wb_row(uint8_t * qs, const uint8_t * tile_src, i
+ }
+ 
+ static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+-    GGML_ASSERT(offset == 0);
+     GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
+-    GGML_UNUSED(size);
+ 
+     const block_nvfp4 * src = (const block_nvfp4 *) data;
+     const int64_t blocks_per_row = t->ne[0] / QK_NVFP4;
+@@ -1589,8 +1598,14 @@ static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset
+     const size_t  matrix_size    = (size_t) n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
+     const size_t  ct_bytes       = (size_t) n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
+ 
+-    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
+-        const block_nvfp4 * src_slice = src + slice * t->ne[1] * blocks_per_row;
++    // a range of whole slices (experts): data holds the slices from offset on
++    const size_t slice_size = (size_t) t->ne[1] * blocks_per_row * sizeof(block_nvfp4);
++    GGML_ASSERT(offset % slice_size == 0);
++    const int64_t start_slice = offset / slice_size;
++    const int64_t end_slice   = (std::min)((int64_t) ((offset + size + slice_size - 1) / slice_size), t->ne[2] * t->ne[3]);
++
++    for (int64_t slice = start_slice; slice < end_slice; ++slice) {
++        const block_nvfp4 * src_slice = src + (slice - start_slice) * t->ne[1] * blocks_per_row;
+         uint8_t * dst_slice = (uint8_t *) t->data + slice * matrix_size;
+ 
+         repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
+@@ -1776,6 +1791,116 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
      }
  }
  
@@ -448,32 +495,61 @@ index 5e1bd57..768cc7d 100644
 +    }
 +}
 +
-+// types whose repack takes a range of whole slices (see htp_repack_tensor_tiled_range)
++// types whose repack takes a range of whole slices (see htp_repack_tensor_tiled_range): every tiled type, so that
++// a write of one expert into a tiled bank never re-tiles the whole bank
 +bool htp_repack_tiled_range_ok(enum ggml_type type) {
 +    switch (type) {
++        case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0:
 +        case GGML_TYPE_Q4_0: case GGML_TYPE_IQ4_NL: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
-+        case GGML_TYPE_Q8_0: case GGML_TYPE_MXFP4: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_Q8_0: case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ4_XS:
 +        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
++        case GGML_TYPE_F16: case GGML_TYPE_F32: case GGML_TYPE_BF16: case GGML_TYPE_F8_E4M3:
 +            return true;
 +        default:
 +            return false;
 +    }
 +}
 +
++void htp_repack_tensor_tiled_inplace(ggml_tensor * tensor) {
++    const int64_t n_slices = tensor->ne[2] * tensor->ne[3];
++    if (n_slices > 1 && htp_repack_tiled_range_ok(tensor->type)) {
++        // slice by slice (expert by expert), with a copy of one slice instead of the whole tensor (a MoE cache
++        // bank is hundreds of MB). Tiled slice i starts at i*tiled, raw slice i at i*raw: when a tiled slice is at
++        // least as large as a raw one (quantized types, F16) tiled slice i only overlaps raw slices i and later,
++        // so the slices go from the last; when it is smaller (F32 is tiled as F16) only raw slices i and earlier,
++        // so they go from the first. Either way every raw slice is copied before anything overwrites it.
++        const size_t slice = (size_t) tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
++        const size_t tiled = htp_tiled_row_size(tensor->type, hex_round_up(tensor->ne[0], 32)) * (size_t) hex_round_up(tensor->ne[1], 32);
++        const bool backward = tiled >= slice;
++        std::vector<uint8_t> raw(slice);
++        for (int64_t k = 0; k < n_slices; ++k) {
++            const int64_t i = backward ? n_slices - 1 - k : k;
++            memcpy(raw.data(), (const uint8_t *) tensor->data + i * slice, slice);
++            htp_repack_tensor_tiled_range(tensor, raw.data(), i * slice, slice);
++        }
++        return;
++    }
++    std::vector<uint8_t> raw(ggml_nbytes(tensor));
++    memcpy(raw.data(), tensor->data, raw.size());
++    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
++}
++
  void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
      GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
  
 diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
-index 178d89e..7ed6d16 100644
+index 178d89e..2f05d89 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.h
 +++ b/ggml/src/ggml-hexagon/htp-repack.h
-@@ -70,6 +70,9 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
+@@ -70,6 +70,11 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
  }
  
  void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
 +// repack the whole slices (experts) in [offset, offset + size) of the raw layout, data holding just them
 +void htp_repack_tensor_tiled_range(struct ggml_tensor * t, const void * data, size_t offset, size_t size);
 +bool htp_repack_tiled_range_ok(enum ggml_type type);
++// repack t, holding raw data, into the tiled layout in place (t->data must hold the larger of the two layouts)
++void htp_repack_tensor_tiled_inplace(struct ggml_tensor * t);
  void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
  
  #endif // HTP_REPACK_H

@@ -9,8 +9,10 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     which the backend refused to tile, and the NPU has no kernel for untiled expert matmuls, so the
     cache switched itself off. A leading view of a weight now tiles with its root and passes the matmul type gate (which refused all quantized views), its memory range spans the root's tiled size; writes into a tiled
     weight re-tile the expert slices they touch (partial writes merged), reads and device copies of
-    tiled views go through the root. The K-quant/IQ4_XS repack takes slice ranges, and the runtime repack of a 3D weight goes slice by slice
-    (one expert of scratch instead of a copy of the whole bank).
+    tiled views go through the root. Every tiled type's repack takes slice ranges (the K-quants, IQ4_XS, Q2_0 and NVFP4 gained it), so a
+    write of one expert re-tiles that expert only, and the runtime repack of a 3D weight goes slice by slice
+    (one expert of scratch instead of a copy of the whole bank; from the last slice, or from the first for
+    F32, whose tiled F16 slices are the smaller).
   - MoE cache reader: on Android the direct-I/O reads are staged in a plain CPU buffer; O_DIRECT into the
     NPU's FastRPC dma-buf host buffer fails on every read. Its pieces end at expert boundaries when
     the destination is tiled: a piece ending inside an expert made the backend merge that expert through an
