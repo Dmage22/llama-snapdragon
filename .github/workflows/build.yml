@@ -15,8 +15,8 @@ on:
         description: the pre-release to publish to; its tag is moved to the commit built, so it must not be a branch's name
         default: streaming-build
       toolchain:
-        description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it)
-        default: v0.8
+        description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it), pinned by its digest
+        default: v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
 
 concurrency:
   group: build
@@ -39,16 +39,20 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
 
-      - uses: actions/checkout@v7
+      # actions pinned by commit, and no token left in either checkout: the image runs in the llama.cpp
+      # tree, and the job's token can replace the release the phone installs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
           ref: ${{ inputs.llama_ref }}
           path: llama.cpp
+          persist-credentials: false
 
       # This branch's changes to llama.cpp: the patches in patches/, applied in order.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: self
+          persist-credentials: false
 
       - name: Apply the patches
         working-directory: llama.cpp
