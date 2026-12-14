@@ -18,3 +18,12 @@ Applied in order to llama.cpp `261cd49c` by the build workflow; the result is pu
     (the n-gram table's row lookups) get `MADV_RANDOM`; experts keep normal readahead, since prompt
     batches compute them on the CPU from the file and read each whole (page by page, a batch took
     ~40 s). `LLAMA_MMAP_RANDOM=0` restores the old behaviour.
+  - Pre-tiled experts: every expert the cache misses was re-tiled into the NPU's layout on the CPU, on
+    the uploading thread while the NPU waited. `LLAMA_MOE_CACHE_TILES=<file>` reads them already tiled
+    from a side file instead, a direct read and a copy; `LLAMA_MOE_CACHE_TILES_BUILD=1` writes the file
+    once when it is missing or stale (each expert read raw with direct I/O, tiled by the backend's own
+    repack, 4 KiB-aligned per expert). The file is checked at every load: its header must match the
+    model's expert tensors and the backend's layout version, and the first expert of each tensor must
+    equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
+    backend side is four `get_proc_address` functions (`ggml_backend_pretile_version`,
+    `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`).

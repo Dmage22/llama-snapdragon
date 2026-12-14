@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660..b327124 100644
+index 39d5660..15de62b 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -684,6 +684,49 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+@@ -684,6 +684,139 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
      return GGML_STATUS_SUCCESS;
  }
  
@@ -49,10 +49,100 @@ index 39d5660..b327124 100644
 +    return (ggml_tensor *) root;
 +}
 +
++// Pre-tiled weights (llama's MoE cache, LLAMA_MOE_CACHE_TILES): the experts of a model converted to the
++// tiled layout once, kept in a side file, and written into a tiled weight as they are, without the repack
++// that every upload of a raw expert costs on the CPU. Reached through the registry's get_proc_address.
++// The version changes with the tiled layout of any type: a side file of another version is not used.
++#define HTP_PRETILE_VERSION 1
++
++static uint32_t ggml_backend_hexagon_pretile_version(void) {
++    return HTP_PRETILE_VERSION;
++}
++
++// bytes of one tiled slice (an expert) of a weight of this type and shape, 0 if it isn't tiled slice by slice
++static size_t htp_pretile_slice_size(enum ggml_type type, int64_t ne0, int64_t ne1) {
++    if (!htp_is_tiled_weight_type(type) || !htp_repack_tiled_range_ok(type) || ne0 < 32 || ne0 % 32 != 0) {
++        return 0;
++    }
++    return htp_tiled_row_size(type, hex_round_up(ne0, 32)) * (size_t) hex_round_up(ne1, 32);
++}
++
++static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size);
++
++// the tiled slice of t (a weight or a leading view of one, tiled or to be tiled when a graph uses it),
++// 0 if pre-tiled slices can't be written into it
++static size_t ggml_backend_hexagon_tiled_slice_size(const struct ggml_tensor * t) {
++    if (t == nullptr || t->buffer == nullptr || t->buffer->iface.set_tensor != ggml_backend_hexagon_buffer_set_tensor) {
++        return 0;
++    }
++    const ggml_tensor * root = htp_tile_root(t);
++    if (root == nullptr || root->ne[3] != 1 || root->data == nullptr) {
++        return 0;
++    }
++    if (!ggml_hexagon_tensor_is_tiled(root) && !ggml_hexagon_tensor_can_tile(root)) {
++        return 0;
++    }
++    return htp_pretile_slice_size(root->type, root->ne[0], root->ne[1]);
++}
++
++// converts one slice of raw data, type [ne0, ne1], into dst in the tiled layout
++// returns the bytes written (dst == NULL: the bytes it would write), 0 if this type or shape isn't tiled slice by slice
++static size_t ggml_backend_hexagon_pretile(enum ggml_type type, int64_t ne0, int64_t ne1, const void * src, void * dst) {
++    const size_t size = htp_pretile_slice_size(type, ne0, ne1);
++    if (size == 0 || dst == nullptr) {
++        return size;
++    }
++    ggml_tensor t = {};
++    t.type  = type;
++    t.ne[0] = ne0;
++    t.ne[1] = ne1;
++    t.ne[2] = 1;
++    t.ne[3] = 1;
++    t.nb[0] = ggml_type_size(type);
++    t.nb[1] = ggml_row_size(type, ne0);
++    t.nb[2] = t.nb[1] * ne1;
++    t.nb[3] = t.nb[2];
++    t.data  = dst;
++    htp_repack_tensor_tiled(&t, src, t.nb[2]);
++    return size;
++}
++
++static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess);
++
++// writes pre-tiled slices into t (see ggml_backend_hexagon_tiled_slice_size): the raw range [offset, offset + size)
++// of t, whole slices, from data holding as many tiled slices; false if t can't take them
++static bool ggml_backend_hexagon_set_tensor_pretiled(struct ggml_tensor * t, const void * data, size_t offset, size_t size) {
++    const size_t tiled = ggml_backend_hexagon_tiled_slice_size(t);
++    if (tiled == 0) {
++        return false;
++    }
++    ggml_tensor * root = (ggml_tensor *) htp_tile_root(t);
++    const size_t raw  = (size_t) root->ne[1] * ggml_row_size(root->type, root->ne[0]);
++    const size_t beg  = (size_t) ((const char *) t->data - (const char *) root->data) + offset;
++    if (beg % raw != 0 || size % raw != 0 || beg + size > ggml_nbytes(root)) {
++        return false;
++    }
++    auto sess = ((ggml_hexagon_shared_buffer *) root->buffer->context)->sess;
++    sess->flush_sync();
++    std::lock_guard<std::mutex> lock(htp_tiled_write_mutex);
++    if (!ggml_hexagon_tensor_is_tiled(root)) {
++        // tiled now rather than at the first graph that uses it, so that the slices land in the layout they are in
++        ggml_hexagon_tensor_repack(root, sess);
++        if (!ggml_hexagon_tensor_is_tiled(root)) {
++            return false;
++        }
++    }
++    if (t != root) {
++        ggml_hexagon_tensor_set_flags(t, HTP_TENSOR_TILED);
++    }
++    memcpy((uint8_t *) root->data + beg / raw * tiled, data, size / raw * tiled);
++    return true;
++}
++
  static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                     ggml_tensor *         tensor,
                                                     const void *          data,
-@@ -701,6 +744,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -701,6 +834,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
      HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
          sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
  
@@ -65,7 +155,7 @@ index 39d5660..b327124 100644
      if (htp_tensor_is_stored_f16(tensor)) {
          htp_pack_tensor_lowered_f16(tensor, data, offset, size);
          return;
-@@ -721,8 +770,9 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -721,8 +860,9 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
      HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
              sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
  
@@ -77,7 +167,7 @@ index 39d5660..b327124 100644
          return;
      }
      if (htp_tensor_is_stored_f16(tensor)) {
-@@ -2664,13 +2714,38 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+@@ -2664,13 +2804,38 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
  }
  
  static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
@@ -119,7 +209,7 @@ index 39d5660..b327124 100644
      ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
  }
  
-@@ -2821,12 +2896,19 @@ struct ggml_hexagon_mem_ranges {
+@@ -2821,12 +2986,19 @@ struct ggml_hexagon_mem_ranges {
  
  static ggml_hexagon_mem_range ggml_hexagon_mem_range_from_tensor(const ggml_tensor * tensor, ggml_hexagon_mem_range_type pt) {
      const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
@@ -140,7 +230,7 @@ index 39d5660..b327124 100644
              /*.pt =*/ pt,
          };
      } else {
-@@ -3042,6 +3124,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -3042,6 +3214,12 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -153,6 +243,25 @@ index 39d5660..b327124 100644
      dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
  
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
+@@ -3572,6 +3750,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+         return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
+     }
++    if (strcmp(name, "ggml_backend_pretile_version") == 0) {
++        return (void *) ggml_backend_hexagon_pretile_version;
++    }
++    if (strcmp(name, "ggml_backend_pretile") == 0) {
++        return (void *) ggml_backend_hexagon_pretile;
++    }
++    if (strcmp(name, "ggml_backend_tiled_slice_size") == 0) {
++        return (void *) ggml_backend_hexagon_tiled_slice_size;
++    }
++    if (strcmp(name, "ggml_backend_set_tensor_pretiled") == 0) {
++        return (void *) ggml_backend_hexagon_set_tensor_pretiled;
++    }
+     return NULL;
+ }
+ 
 diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
 index 7c48233..367ee59 100644
 --- a/ggml/src/ggml-hexagon/htp-common.h
@@ -399,10 +508,82 @@ index 5f158b6..a8b5247 100644
                      strerror(errno));
          }
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9899c77..590d36c 100644
+index 9899c77..f478c1c 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -565,6 +565,12 @@ struct moe_cache_reader {
+@@ -9,6 +9,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <array>
+ #include <cerrno>
+ #include <cmath>
+@@ -21,11 +22,14 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <thread>
++#include <tuple>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+ 
+ #if defined(__linux__)
++#include <fcntl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #elif defined(__APPLE__)
+ #include <fcntl.h>
+@@ -491,6 +495,7 @@ struct moe_cache_reader {
+         const uint8_t * src;
+         size_t          skew;   // of src in buf
+         size_t          n;      // bytes uploaded
++        size_t          n_tiled = 0; // a pre-tiled piece: the tiled bytes in buf for the n raw bytes of dst (see tiles)
+     };
+ 
+     struct slot {
+@@ -499,11 +504,40 @@ struct moe_cache_reader {
+         bool                 busy;
+     };
+ 
++    // the backend's pre-tiled writes (ggml-hexagon's get_proc_address), nullptr if it has none
++    using tiled_slice_size_t = size_t (*)(const ggml_tensor * t);
++    using set_pretiled_t     = bool (*)(ggml_tensor * t, const void * data, size_t offset, size_t size);
++    using pretile_t          = size_t (*)(ggml_type type, int64_t ne0, int64_t ne1, const void * src, void * dst);
++    using pretile_version_t  = uint32_t (*)(void);
++
+     struct stage {
+         ggml_backend_buffer_ptr buf;
+         std::vector<slot> slots;
+         size_t next = 0; // slot of the next piece
++        tiled_slice_size_t tiled_slice_size = nullptr;
++        set_pretiled_t     set_pretiled     = nullptr;
++    };
++
++    // LLAMA_MOE_CACHE_TILES: the experts already in the backend's tiled layout, in a side file written once
++    // (LLAMA_MOE_CACHE_TILES_BUILD=1), so that an upload is a read and a copy instead of a read and a repack on
++    // the CPU. Format, little endian: "LLMTILES", u32 format (1), u32 the backend's pretile version, u64 entries,
++    // then per entry (128 bytes) char name[64], i32 type, i32 0, i64 ne0, ne1, ne2, u64 raw slice, tiled slice,
++    // stride, offset of slice 0, offset of the tensor in its model file, size of that file; the header is padded
++    // to 4 KiB, each slice to its stride (a multiple of 4 KiB), so that every slice is one aligned direct read.
++    struct tile_entry {
++        const ggml_tensor * w;
++        size_t raw;    // bytes of a raw slice (an expert)
++        size_t tiled;  // bytes of a tiled slice
++        size_t stride; // between the slices in the file
++        size_t offs;   // of slice 0 in the file
+     };
++    pretile_t         pretile         = nullptr;
++    pretile_version_t pretile_version = nullptr;
++    std::vector<tile_entry> tiles;
++#if defined(__linux__)
++    int    tiles_fd    = -1;
++#endif
++    size_t tiles_align = 4096;
+ 
+     std::vector<file> files;
+     std::unordered_map<ggml_backend_t, stage> stages;
+@@ -565,6 +599,12 @@ struct moe_cache_reader {
                  buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                  pad  = align_max;
              }
@@ -415,3 +596,394 @@ index 9899c77..590d36c 100644
  #endif
              ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+@@ -577,6 +617,13 @@ struct moe_cache_reader {
+             }
+             stage & st = stages[backend];
+             st.buf = std::move(buf);
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++            st.tiled_slice_size = (tiled_slice_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_slice_size");
++            st.set_pretiled     = (set_pretiled_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensor_pretiled");
++            if (pretile == nullptr) {
++                pretile         = (pretile_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_pretile");
++                pretile_version = (pretile_version_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pretile_version");
++            }
+             for (int32_t i = 0; i < n_slots; ++i) {
+                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+             }
+@@ -617,6 +664,11 @@ struct moe_cache_reader {
+         for (const file & f : files) {
+             CloseHandle(f.fd);
+         }
++#endif
++#if defined(__linux__)
++        if (tiles_fd >= 0) {
++            close(tiles_fd);
++        }
+ #endif
+     }
+ 
+@@ -692,6 +744,310 @@ struct moe_cache_reader {
+         }
+     }
+ 
++    // r as pre-tiled pieces, one per slice, if the tiles hold its source and the backend takes them for its destination
++    bool add_tiled(const stage & st, const range & r) {
++#if defined(__linux__)
++        if (tiles_fd < 0 || st.set_pretiled == nullptr || st.tiled_slice_size == nullptr) {
++            return false;
++        }
++        for (const tile_entry & te : tiles) {
++            const uint8_t * base = (const uint8_t *) te.w->data;
++            if (r.src < base || r.src + r.size > base + ggml_nbytes(te.w)) {
++                continue;
++            }
++            const size_t offs = r.src - base;
++            if (offs % te.raw != 0 || r.size % te.raw != 0 || r.offs % te.raw != 0 || st.tiled_slice_size(r.dst) != te.tiled) {
++                return false;
++            }
++            const size_t n_read = GGML_PAD(te.tiled, tiles_align);
++            for (size_t k = 0; k < r.size / te.raw; ++k) {
++                const size_t e = offs / te.raw + k;
++                piece p = { tiles_fd, te.offs + e*te.stride, n_read, n_read, tiles_align, nullptr, r.dst, r.offs + k*te.raw, r.src + k*te.raw, 0, te.raw };
++                p.n_tiled = te.tiled;
++                pieces.push_back(p);
++            }
++            return true;
++        }
++#else
++        GGML_UNUSED(st);
++        GGML_UNUSED(r);
++#endif
++        return false;
++    }
++
++    // opens the tiles of these host experts (with the bank each is uploaded to, and its backend) at path, checked
++    // against the model and the backend's tiled layout; writes them first if build and they are missing or stale
++    void open_tiles(const std::string & path, bool build, const std::vector<std::tuple<const ggml_tensor *, const ggml_tensor *, ggml_backend_t>> & experts) {
++#if defined(__linux__)
++        if (pretile == nullptr || pretile_version == nullptr) {
++            LLAMA_LOG_WARN("%s: the backend has no pre-tiled layout, LLAMA_MOE_CACHE_TILES is not used\n", __func__);
++            return;
++        }
++        struct want {
++            const ggml_tensor * w;
++            const file * f;
++            size_t src_offs, raw, tiled, stride, offs;
++        };
++        std::vector<want> wants;
++        for (const auto & [w, bank, backend] : experts) {
++            const auto it = stages.find(backend);
++            if (it == stages.end() || it->second.tiled_slice_size == nullptr || it->second.set_pretiled == nullptr) {
++                continue;
++            }
++            const file * f = find((const uint8_t *) w->data, ggml_nbytes(w));
++            const size_t raw = w->nb[2];
++            if (f == nullptr || w->ne[3] != 1 || ggml_nbytes(w) != raw*w->ne[2]) {
++                continue;
++            }
++            const size_t tiled = pretile(w->type, w->ne[0], w->ne[1], nullptr, nullptr);
++            const size_t stride = GGML_PAD(tiled, tiles_align);
++            if (tiled == 0 || stride > slot_size || it->second.tiled_slice_size(bank) != tiled) {
++                continue;
++            }
++            wants.push_back({ w, f, (size_t) ((const uint8_t *) w->data - f->addr), raw, tiled, stride, 0 });
++        }
++        if (wants.empty()) {
++            LLAMA_LOG_WARN("%s: no experts the backend takes pre-tiled, LLAMA_MOE_CACHE_TILES is not used\n", __func__);
++            return;
++        }
++
++        // the header this model and backend give
++        std::vector<uint8_t> header;
++        auto put = [&](const void * v, size_t n) { header.insert(header.end(), (const uint8_t *) v, (const uint8_t *) v + n); };
++        auto put_u32 = [&](uint32_t v) { put(&v, sizeof(v)); };
++        auto put_u64 = [&](uint64_t v) { put(&v, sizeof(v)); };
++        put("LLMTILES", 8);
++        put_u32(1);
++        put_u32(pretile_version());
++        put_u64(wants.size());
++        const size_t header_size = GGML_PAD(24 + 128*wants.size(), tiles_align);
++        size_t offs = header_size;
++        for (want & wt : wants) {
++            wt.offs = offs;
++            offs += wt.stride*wt.w->ne[2];
++            char name[64] = {};
++            snprintf(name, sizeof(name), "%s", wt.w->name);
++            put(name, sizeof(name));
++            put_u32((uint32_t) wt.w->type);
++            put_u32(0);
++            put_u64(wt.w->ne[0]);
++            put_u64(wt.w->ne[1]);
++            put_u64(wt.w->ne[2]);
++            put_u64(wt.raw);
++            put_u64(wt.tiled);
++            put_u64(wt.stride);
++            put_u64(wt.offs);
++            put_u64(wt.src_offs);
++            put_u64(wt.f->size);
++        }
++        header.resize(header_size, 0);
++        const size_t file_size = offs;
++
++        // aligned buffers for direct I/O
++        auto alloc = [&](size_t n) {
++            void * ptr = nullptr;
++            if (posix_memalign(&ptr, tiles_align, GGML_PAD(n, tiles_align)) != 0) {
++                ptr = nullptr;
++            }
++            return std::unique_ptr<uint8_t, decltype(&free)>((uint8_t *) ptr, &free);
++        };
++        size_t stride_max = 0;
++        size_t raw_max    = 0;
++        for (const want & wt : wants) {
++            stride_max = std::max(stride_max, wt.stride);
++            raw_max    = std::max(raw_max, wt.raw);
++        }
++
++        auto pread_all = [](int fd, uint8_t * buf, size_t n, size_t at) {
++            size_t done = 0;
++            while (done < n) {
++                const ssize_t r = pread(fd, buf + done, n - done, (off_t) (at + done));
++                if (r < 0 && errno == EINTR) {
++                    continue;
++                }
++                if (r <= 0) {
++                    return false;
++                }
++                done += (size_t) r;
++            }
++            return true;
++        };
++
++        // the file at path holds these tiles: the header matches, and slice 0 of every tensor is what the backend makes of it now
++        auto check = [&](int fd) {
++            struct stat sb;
++            if (fstat(fd, &sb) != 0 || (size_t) sb.st_size != file_size) {
++                return false;
++            }
++            auto hb = alloc(header_size);
++            if (!hb || !pread_all(fd, hb.get(), header_size, 0) || memcmp(hb.get(), header.data(), header_size) != 0) {
++                return false;
++            }
++            auto fb = alloc(stride_max);
++            std::vector<uint8_t> mine(stride_max);
++            for (const want & wt : wants) {
++                if (!fb || !pread_all(fd, fb.get(), wt.stride, wt.offs) ||
++                    pretile(wt.w->type, wt.w->ne[0], wt.w->ne[1], wt.w->data, mine.data()) != wt.tiled ||
++                    memcmp(fb.get(), mine.data(), wt.tiled) != 0) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        auto open_ro = [&]() {
++            int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
++            if (fd < 0) {
++                fd = open(path.c_str(), O_RDONLY);
++            }
++            return fd;
++        };
++
++        int fd = open_ro();
++        bool ok_tiles = fd >= 0 && check(fd);
++        if (!ok_tiles && build) {
++            if (fd >= 0) {
++                close(fd);
++                fd = -1;
++            }
++            ok_tiles = build_tiles(path, wants.size(), header, file_size, raw_max, stride_max, alloc,
++                [&](size_t i) { const want & wt = wants[i]; return std::make_tuple(wt.w, wt.f, wt.src_offs, wt.raw, wt.tiled, wt.stride, wt.offs); });
++            if (ok_tiles) {
++                fd = open_ro();
++                ok_tiles = fd >= 0 && check(fd);
++            }
++        }
++        if (!ok_tiles) {
++            if (fd >= 0) {
++                close(fd);
++            }
++            LLAMA_LOG_WARN("%s: %s %s, the experts are tiled on upload%s\n", __func__, path.c_str(),
++                build ? "could not be written" : "is missing or doesn't match this model and backend",
++                build ? "" : " (LLAMA_MOE_CACHE_TILES_BUILD=1 writes it)");
++            return;
++        }
++        tiles_fd = fd;
++        for (const want & wt : wants) {
++            tiles.push_back({ wt.w, wt.raw, wt.tiled, wt.stride, wt.offs });
++        }
++        LLAMA_LOG_INFO("%s: %zu expert tensors read pre-tiled from %s (%.2f GiB)\n", __func__, tiles.size(), path.c_str(), file_size/1024.0/1024.0/1024.0);
++#else
++        GGML_UNUSED(path);
++        GGML_UNUSED(build);
++        GGML_UNUSED(experts);
++        LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_TILES is not supported on this platform\n", __func__);
++#endif
++    }
++
++#if defined(__linux__)
++    // writes the tiles: every slice read raw with direct I/O, tiled by the backend and written at its place, then the header
++    template <typename Alloc, typename Get>
++    bool build_tiles(const std::string & path, size_t n_entries, const std::vector<uint8_t> & header, size_t file_size,
++                     size_t raw_max, size_t stride_max, Alloc && alloc, Get && get) {
++        const std::string tmp = path + ".tmp";
++        int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
++        if (out < 0) {
++            out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++        }
++        if (out < 0) {
++            LLAMA_LOG_ERROR("%s: cannot create %s: %s\n", __func__, tmp.c_str(), strerror(errno));
++            return false;
++        }
++        std::vector<size_t> first(n_entries + 1, 0); // first job of each entry
++        for (size_t i = 0; i < n_entries; ++i) {
++            first[i + 1] = first[i] + (size_t) std::get<0>(get(i))->ne[2];
++        }
++        const size_t n_jobs = first[n_entries];
++        LLAMA_LOG_INFO("%s: writing %zu pre-tiled experts to %s (%.2f GiB), once\n", __func__, n_jobs, path.c_str(), file_size/1024.0/1024.0/1024.0);
++
++        auto pwrite_all = [](int fd, const uint8_t * buf, size_t n, size_t at) {
++            size_t done = 0;
++            while (done < n) {
++                const ssize_t r = pwrite(fd, buf + done, n - done, (off_t) (at + done));
++                if (r < 0 && errno == EINTR) {
++                    continue;
++                }
++                if (r <= 0) {
++                    return false;
++                }
++                done += (size_t) r;
++            }
++            return true;
++        };
++
++        std::atomic<size_t> next{0};
++        std::atomic<size_t> done{0};
++        std::atomic<bool>   failed{false};
++        std::mutex log_mutex;
++        int last_pct = -1;
++        auto work = [&]() {
++            size_t align_max = tiles_align;
++            for (const file & f : files) {
++                align_max = std::max(align_max, f.align);
++            }
++            auto rawbuf  = alloc(raw_max + 2*align_max);
++            auto tilebuf = alloc(stride_max);
++            if (!rawbuf || !tilebuf) {
++                failed = true;
++                return;
++            }
++            for (size_t j; !failed && (j = next++) < n_jobs; ) {
++                const size_t i = std::upper_bound(first.begin(), first.end(), j) - first.begin() - 1;
++                const size_t e = j - first[i];
++                const auto [w, f, src_offs, raw, tiled, stride, offs] = get(i);
++                const size_t at     = src_offs + e*raw;
++                const size_t skew   = at & (f->align - 1);
++                const size_t n_read = GGML_PAD(skew + raw, f->align);
++                const size_t start  = at - skew;
++                const piece rp = { f->fd, start, n_read, std::min(n_read, f->size - start), f->align, rawbuf.get(), nullptr, 0, nullptr, skew, raw };
++                if (!read_piece(rp)) {
++                    failed = true;
++                    break;
++                }
++                memset(tilebuf.get() + tiled, 0, stride - tiled);
++                if (pretile(w->type, w->ne[0], w->ne[1], rawbuf.get() + skew, tilebuf.get()) != tiled ||
++                    !pwrite_all(out, tilebuf.get(), stride, offs + e*stride)) {
++                    failed = true;
++                    break;
++                }
++                const size_t n_done = ++done;
++                const int pct = (int) (100*n_done/n_jobs);
++                if (pct % 5 == 0) {
++                    std::lock_guard<std::mutex> lock(log_mutex);
++                    if (pct != last_pct) {
++                        last_pct = pct;
++                        LLAMA_LOG_INFO("%s: %d%%\n", __func__, pct);
++                    }
++                }
++            }
++        };
++        std::vector<std::thread> threads;
++        for (int t = 0; t < 4; ++t) {
++            threads.emplace_back(work);
++        }
++        for (auto & t : threads) {
++            t.join();
++        }
++        if (!failed) {
++            auto hb = alloc(header.size());
++            failed = !hb;
++            if (hb) {
++                memcpy(hb.get(), header.data(), header.size());
++                failed = !pwrite_all(out, hb.get(), header.size(), 0);
++            }
++        }
++        if (!failed && fsync(out) != 0) {
++            failed = true;
++        }
++        close(out);
++        if (failed || rename(tmp.c_str(), path.c_str()) != 0) {
++            LLAMA_LOG_ERROR("%s: writing %s failed: %s\n", __func__, path.c_str(), strerror(errno));
++            unlink(tmp.c_str());
++            return false;
++        }
++        return true;
++    }
++#endif
++
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+         const auto it = stages.find(backend);
+@@ -706,6 +1062,9 @@ struct moe_cache_reader {
+         // the workers are idle between uploads
+         pieces.clear();
+         for (const range & r : ranges) {
++            if (add_tiled(st, r)) {
++                continue;
++            }
+             const file * f = find(r.src, r.size);
+             if (f == nullptr) {
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+@@ -759,13 +1118,18 @@ struct moe_cache_reader {
+                 }
+             }
+             if (p.buf != nullptr && state[i] == 1) {
+-                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
++                if (p.n_tiled > 0) {
++                    const bool res = st.set_pretiled(p.dst, p.buf + p.skew, p.dst_offs, p.n);
++                    GGML_ASSERT(res && "pre-tiled write refused after its check");
++                } else {
++                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
++                }
+                 slot & s = st.slots[(st.next + i) % st.slots.size()];
+                 if (s.event) {
+                     ggml_backend_event_record(s.event, backend);
+                 }
+                 s.busy = true;
+-                bytes += p.n;
++                bytes += p.n_tiled > 0 ? p.n_tiled : p.n;
+             } else {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+             }
+@@ -1469,6 +1833,22 @@ struct llama_moe_cache::impl {
+                     if (reader->stages.empty()) {
+                         reader.reset();
+                     }
++                    // LLAMA_MOE_CACHE_TILES=<path>: the experts read already tiled (see moe_cache_reader::tiles)
++                    const char * env_tiles = getenv("LLAMA_MOE_CACHE_TILES");
++                    if (reader && env_tiles != nullptr && *env_tiles != '\0') {
++                        std::vector<std::tuple<const ggml_tensor *, const ggml_tensor *, ggml_backend_t>> experts;
++                        for (const layer & l : layers) {
++                            if (l.ig < 0) {
++                                continue;
++                            }
++                            const group & g = groups[l.ig];
++                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                                experts.emplace_back(l.experts[ip], g.banks[ip], devices[g.id].backend);
++                            }
++                        }
++                        const char * env_build = getenv("LLAMA_MOE_CACHE_TILES_BUILD");
++                        reader->open_tiles(env_tiles, env_build != nullptr && atoi(env_build) != 0, experts);
++                    }
+                 }
+             }
+         }
