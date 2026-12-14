@@ -1,0 +1,48 @@
+# Tests of the patches
+
+The patches in `patches/` change code that mostly runs only on the phone (the Hexagon NPU), but these
+parts build and run anywhere:
+
+- `moe/repack_test.cpp` (patch 0001): the Hexagon backend's CPU-side repack. For every tiled weight
+  type, tiling experts one at a time by slice range, one expert as its own tensor (what the pre-tiled
+  side file holds) and the in-place repack of a bank must give the bytes of tiling the whole bank at
+  once, with nothing written past it. `htp-repack.cpp` builds alone, with a few ggml functions stubbed.
+- `moe/io_test.cpp` (patch 0001): the MoE cache reader's helpers in `src/llama-moe-cache-io.h`: the
+  direct-I/O pieces end at expert boundaries, the pre-tiled side file's header holds every entry, and
+  a build of it checks and reserves its room, replaces a stale file and has its temporary file to
+  itself.
+- `server/snapshots_test.py` (patch 0002): llama-server's snapshots and checkpoints on storage
+  (`LLAMA_SERVER_SNAPSHOT_DIR`), against a CPU build of the patched llama-server and two tiny random
+  hybrid MoE models (`test-llama-archs -a qwen35moe -o`, 8 MB each: recurrent layers, so checkpoints
+  are made as with the phone's Qwen4) run with the phone's flags (`--cache-ram 0 --no-kv-unified`).
+  Each case starts its own server on a fresh folder.
+
+What none of them covers: anything on the NPU itself (the tiled writes, `set_tensor_pretiled`, the
+device copy), the reader's threads and direct I/O against a real model, and the tiles file build.
+Those are checked on the phone.
+
+## Running them
+
+The tree is upstream llama.cpp at the commit in `.github/workflows/build.yml` with both patches
+applied in order:
+
+```sh
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git checkout 261cd49cda06bcecb74380acc9c6565a22fd0a79
+git apply ../llama-snapdragon/patches/0001-npu-moe-cache-and-random-mmap.patch
+git apply ../llama-snapdragon/patches/0002-server-storage-snapshots.patch
+```
+
+The MoE cache tests alone (seconds, any Linux or Termux with a C++17 compiler):
+
+```sh
+sh ../llama-snapdragon/tests/run.sh .
+```
+
+With the snapshot tests too, after a CPU build (about 20 minutes on a Raspberry Pi 5):
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON -DLLAMA_OPENSSL=OFF
+cmake --build build --target llama-server test-llama-archs
+sh ../llama-snapdragon/tests/run.sh . build/bin
+```

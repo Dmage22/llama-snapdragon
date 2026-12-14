@@ -1,0 +1,37 @@
+#!/bin/sh
+# Runs the tests of the patches (see tests/README.md). Usage:
+#   tests/run.sh <llama.cpp tree with the patches applied> [<folder with a CPU build's llama-server and test-llama-archs>]
+# The MoE cache tests build alone (a C++17 compiler, Linux or Termux); the snapshot tests need the CPU build.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+L=$(cd "$1" && pwd)
+BIN=${2:-}
+out=$(mktemp -d "${TMPDIR:-/tmp}/llama-snapdragon-tests.XXXX")
+CXX=${CXX:-$(command -v g++ || command -v clang++)}
+fails=0
+
+if [ -f "$here/moe/repack_test.cpp" ]; then
+  echo "== MoE cache: repack by slice range"
+  "$CXX" -std=c++17 -O1 -pthread -I"$L/ggml/include" -I"$L/ggml/src" -I"$L/ggml/src/ggml-hexagon" \
+    "$L/ggml/src/ggml-hexagon/htp-repack.cpp" "$here/moe/repack_test.cpp" -o "$out/repack_test"
+  "$out/repack_test" || fails=$((fails + 1))
+fi
+
+if [ -f "$here/moe/io_test.cpp" ]; then
+  echo "== MoE cache: reader pieces, tiles header, tiles file"
+  "$CXX" -std=c++17 -O1 -I"$L/src" "$here/moe/io_test.cpp" -o "$out/io_test"
+  "$out/io_test" "$out" || fails=$((fails + 1))
+fi
+
+if [ -n "$BIN" ]; then
+  echo "== llama-server: snapshots and checkpoints on storage"
+  BIN=$(cd "$BIN" && pwd)
+  # two tiny random hybrid (recurrent + attention) MoE models of the same shapes, other weights
+  (cd "$out" && LD_LIBRARY_PATH="$BIN" "$BIN/test-llama-archs" -a qwen35moe -s 1 -o . >/dev/null && mv qwen35moe-moe.gguf a.gguf &&
+    LD_LIBRARY_PATH="$BIN" "$BIN/test-llama-archs" -a qwen35moe -s 2 -o . >/dev/null && mv qwen35moe-moe.gguf b.gguf)
+  python3 "$here/server/snapshots_test.py" "$BIN" "$out/a.gguf" "$out/b.gguf" "$out/server" || fails=$((fails + 1))
+fi
+
+rm -rf "$out"
+echo "$fails test programs failed"
+exit "$fails"
