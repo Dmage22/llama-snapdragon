@@ -11,6 +11,11 @@ parts build and run anywhere:
   direct-I/O pieces end at expert boundaries, the pre-tiled side file's header holds every entry, and
   a build of it checks and reserves its room, replaces a stale file and has its temporary file to
   itself.
+- `moe/load_test.cpp` (patch 0001): the background loader of the prompts' layers
+  (`src/llama-moe-cache-load.h`): the right bytes for layer after layer in two halves, unneeded reads
+  dropped, nothing written after a cancel or the next start, and the fallback for a failed read. Clean
+  under the address and thread sanitizers (`SANITIZE=-fsanitize=thread`; not on Termux, where the thread
+  sanitizer crashes).
 - `server/snapshots_test.py` (patch 0002): llama-server's snapshots and checkpoints on storage
   (`LLAMA_SERVER_SNAPSHOT_DIR`), against a CPU build of the patched llama-server and two tiny random
   hybrid MoE models (`test-llama-archs -a qwen35moe -o`, 8 MB each: recurrent layers, so checkpoints

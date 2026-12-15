@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e1542642310d3c 100644
+index 39d5660787680db22779d252f0504f93ea5c8249..937aa1f457281954a2cbb768c373ebb5722e6aea 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -684,6 +684,139 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+@@ -684,6 +684,166 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
      return GGML_STATUS_SUCCESS;
  }
  
@@ -139,10 +139,37 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
 +    return true;
 +}
 +
++// where the tiled slice at the raw offset of t (see ggml_backend_hexagon_tiled_slice_size) is in host-visible memory, the
++// following slices of t after it, NULL if t can't take pre-tiled slices. For writers on other threads while a graph runs:
++// the caller makes sure that no graph in flight reads the slices it writes (every batch ends with a flush and invalidate
++// of the NPU's caches, so the next graph reads what was written)
++static void * ggml_backend_hexagon_tiled_slice_data(struct ggml_tensor * t, size_t offset) {
++    const size_t tiled = ggml_backend_hexagon_tiled_slice_size(t);
++    if (tiled == 0) {
++        return NULL;
++    }
++    ggml_tensor * root = (ggml_tensor *) htp_tile_root(t);
++    const size_t raw = (size_t) root->ne[1] * ggml_row_size(root->type, root->ne[0]);
++    const size_t beg = (size_t) ((const char *) t->data - (const char *) root->data) + offset;
++    if (beg % raw != 0 || beg >= ggml_nbytes(root)) {
++        return NULL;
++    }
++    auto sess = ((ggml_hexagon_shared_buffer *) root->buffer->context)->sess;
++    if (!ggml_hexagon_tensor_is_tiled(root)) {
++        sess->flush_sync();
++        std::lock_guard<std::mutex> lock(htp_tiled_write_mutex);
++        ggml_hexagon_tensor_repack(root, sess);
++        if (!ggml_hexagon_tensor_is_tiled(root)) {
++            return NULL;
++        }
++    }
++    return (uint8_t *) root->data + beg / raw * tiled;
++}
++
  static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                     ggml_tensor *         tensor,
                                                     const void *          data,
-@@ -701,6 +834,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -701,6 +861,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
      HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
          sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
  
@@ -155,7 +182,7 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
      if (htp_tensor_is_stored_f16(tensor)) {
          htp_pack_tensor_lowered_f16(tensor, data, offset, size);
          return;
-@@ -721,8 +860,9 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -721,8 +887,9 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
      HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
              sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
  
@@ -167,7 +194,7 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
          return;
      }
      if (htp_tensor_is_stored_f16(tensor)) {
-@@ -2664,13 +2804,23 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+@@ -2664,13 +2831,23 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
  }
  
  static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
@@ -194,7 +221,7 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
      ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
  }
  
-@@ -2821,12 +2971,19 @@ struct ggml_hexagon_mem_ranges {
+@@ -2821,12 +2998,19 @@ struct ggml_hexagon_mem_ranges {
  
  static ggml_hexagon_mem_range ggml_hexagon_mem_range_from_tensor(const ggml_tensor * tensor, ggml_hexagon_mem_range_type pt) {
      const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
@@ -215,7 +242,7 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
              /*.pt =*/ pt,
          };
      } else {
-@@ -3042,6 +3199,14 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+@@ -3042,6 +3226,14 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
          return false;
      }
  
@@ -230,7 +257,7 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
      dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
  
      auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
-@@ -3572,6 +3737,18 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+@@ -3572,6 +3764,21 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
      if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *) ggml_backend_hexagon_comm_allreduce_tensor;
      }
@@ -245,6 +272,9 @@ index 39d5660787680db22779d252f0504f93ea5c8249..c946dc5366ede3a22cc9c23ac5e15426
 +    }
 +    if (strcmp(name, "ggml_backend_set_tensor_pretiled") == 0) {
 +        return (void *) ggml_backend_hexagon_set_tensor_pretiled;
++    }
++    if (strcmp(name, "ggml_backend_tiled_slice_data") == 0) {
++        return (void *) ggml_backend_hexagon_tiled_slice_data;
 +    }
      return NULL;
  }
@@ -767,15 +797,230 @@ index 0000000000000000000000000000000000000000..ed8943f21bcda64265cada96226d6eaa
 +    return fd;
 +}
 +#endif
+diff --git a/src/llama-moe-cache-load.h b/src/llama-moe-cache-load.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb37f835994c5d22800f0869617531cab973164c
+--- /dev/null
++++ b/src/llama-moe-cache-load.h
+@@ -0,0 +1,208 @@
++#pragma once
++
++// Loads the pre-tiled experts of a layer into device memory in the background, for the MoE cache's large batches
++// (llama-moe-cache.cpp, "large"): the next layer is loaded while the device computes the current one. Apart from
++// ggml and llama, so that tests can build it alone.
++
++#include <cerrno>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#if defined(__linux__)
++#include <unistd.h>
++
++struct llama_moe_layer_loader {
++    // n consecutive experts of one tensor: n*stride bytes at offs of the file, tiled bytes of each go to dst one after the other
++    struct job {
++        int       fd;
++        size_t    offs;   // aligned
++        size_t    stride; // aligned, at least tiled
++        size_t    tiled;
++        int32_t   first;  // expert
++        int32_t   n;
++        uint8_t * dst;
++        int32_t   tensor; // for fallback
++    };
++
++    // writes the experts of a job whose read failed, from another source
++    using fallback_t = std::function<void(const job &)>;
++
++    uint64_t bytes    = 0; // read
++    uint64_t n_failed = 0; // jobs written by the fallback
++
++    llama_moe_layer_loader(int n_threads, size_t buf_size, size_t align, fallback_t fallback) : buf_size(buf_size), fallback(std::move(fallback)) {
++        for (int i = 0; i < n_threads; ++i) {
++            void * buf = nullptr;
++            if (posix_memalign(&buf, align, buf_size) != 0) {
++                break;
++            }
++            bufs.push_back((uint8_t *) buf);
++        }
++        for (uint8_t * buf : bufs) {
++            workers.emplace_back([this, buf] { worker(buf); });
++        }
++    }
++
++    ~llama_moe_layer_loader() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (auto & t : workers) {
++            t.join();
++        }
++        for (uint8_t * buf : bufs) {
++            free(buf);
++        }
++    }
++
++    llama_moe_layer_loader(const llama_moe_layer_loader &) = delete;
++    llama_moe_layer_loader & operator=(const llama_moe_layer_loader &) = delete;
++
++    bool ok() const { return !workers.empty(); }
++
++    // the layer being loaded or loaded, -1 if none
++    int32_t layer() const { return cur; }
++
++    // start loading a layer, in the order of the jobs. What was left of the one before is dropped; on return nothing writes
++    // to its memory any more
++    void start(int32_t layer, std::vector<job> js) {
++        std::unique_lock<std::mutex> lock(mutex);
++        drop(lock);
++        cur  = layer;
++        jobs = std::move(js);
++        state.assign(jobs.size(), PENDING);
++        wanted.assign(jobs.size(), 0);
++        queue.resize(jobs.size());
++        for (size_t i = 0; i < queue.size(); ++i) {
++            queue[i] = i;
++        }
++        cv_work.notify_all();
++    }
++
++    // wait for the experts of the layer with used[e] != 0, the others that are not being read yet are dropped
++    void need(const std::vector<uint8_t> & used) {
++        std::unique_lock<std::mutex> lock(mutex);
++        queue.clear();
++        head   = 0;
++        n_wait = 0;
++        for (size_t j = 0; j < jobs.size(); ++j) {
++            bool want = false;
++            for (int32_t e = jobs[j].first; e < jobs[j].first + jobs[j].n; ++e) {
++                want = want || used[e] != 0;
++            }
++            if (!want || state[j] == DONE) {
++                continue;
++            }
++            wanted[j] = 1;
++            n_wait++;
++            if (state[j] == PENDING) {
++                queue.push_back(j);
++            }
++        }
++        cv_work.notify_all();
++        cv_done.wait(lock, [this] { return n_wait == 0; });
++    }
++
++    // drop the layer, on return nothing writes to its memory any more
++    void cancel() {
++        std::unique_lock<std::mutex> lock(mutex);
++        drop(lock);
++        cur = -1;
++    }
++
++private:
++    enum : uint8_t { PENDING, RUNNING, DONE };
++
++    void drop(std::unique_lock<std::mutex> & lock) {
++        queue.clear();
++        head = 0;
++        cv_idle.wait(lock, [this] { return n_running == 0; });
++    }
++
++    static bool read_all(const job & j, uint8_t * buf) {
++        const size_t size = j.stride*j.n;
++        for (size_t done = 0; done < size; ) {
++            const ssize_t n = pread(j.fd, buf + done, size - done, (off_t) (j.offs + done));
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) {
++                return false;
++            }
++            done += (size_t) n;
++        }
++        return true;
++    }
++
++    void worker(uint8_t * buf) {
++        std::unique_lock<std::mutex> lock(mutex);
++        for (;;) {
++            cv_work.wait(lock, [this] { return stop || head < queue.size(); });
++            if (stop) {
++                return;
++            }
++            const size_t i = queue[head++];
++            const job    j = jobs[i];
++            state[i] = RUNNING;
++            n_running++;
++            lock.unlock();
++
++            const bool res = j.stride*j.n <= buf_size && read_all(j, buf);
++            if (res) {
++                if (j.stride == j.tiled) {
++                    memcpy(j.dst, buf, j.tiled*j.n);
++                } else {
++                    for (int32_t k = 0; k < j.n; ++k) {
++                        memcpy(j.dst + k*j.tiled, buf + k*j.stride, j.tiled);
++                    }
++                }
++            } else {
++                fallback(j);
++            }
++
++            lock.lock();
++            state[i] = DONE;
++            n_running--;
++            if (res) {
++                bytes += j.stride*j.n;
++            } else {
++                n_failed++;
++            }
++            if (wanted[i] && --n_wait == 0) {
++                cv_done.notify_all();
++            }
++            if (n_running == 0) {
++                cv_idle.notify_all();
++            }
++        }
++    }
++
++    const size_t     buf_size;
++    const fallback_t fallback;
++
++    std::vector<uint8_t *>   bufs;
++    std::vector<std::thread> workers;
++    std::mutex mutex;
++    std::condition_variable cv_work;
++    std::condition_variable cv_done;
++    std::condition_variable cv_idle;
++
++    int32_t              cur = -1;
++    std::vector<job>     jobs;
++    std::vector<uint8_t> state;
++    std::vector<uint8_t> wanted;
++    std::vector<size_t>  queue; // jobs to read, from head on
++    size_t head      = 0;
++    size_t n_wait    = 0; // wanted jobs not done
++    size_t n_running = 0;
++    bool   stop      = false;
++};
++#endif
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a034d56f74 100644
+index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..62d36e8e6e7d01866b9a8d936cb4b249344c9089 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -4,11 +4,13 @@
+@@ -4,11 +4,14 @@
  #include "llama-impl.h"
  #include "llama-memory.h"
  #include "llama-mmap.h"
 +#include "llama-moe-cache-io.h"
++#include "llama-moe-cache-load.h"
  #include "llama-model.h"
  
  #include "ggml-cpp.h"
@@ -785,7 +1030,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  #include <array>
  #include <cerrno>
  #include <cmath>
-@@ -21,11 +23,14 @@
+@@ -21,11 +24,14 @@
  #include <sstream>
  #include <stdexcept>
  #include <thread>
@@ -800,7 +1045,36 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  #include <unistd.h>
  #elif defined(__APPLE__)
  #include <fcntl.h>
-@@ -487,9 +492,11 @@ struct moe_cache_reader {
+@@ -105,6 +111,28 @@ struct moe_cache_lru {
+         seen.assign(n_expert, 0);
+     }
+ 
++    // forget the cached experts, their use counts stay
++    void clear() {
++        std::fill(key_of.begin(), key_of.end(), -1);
++        for (int32_t s = 0; s < n_slots; ++s) {
++            prev[s] = s - 1;
++            next[s] = s + 1 < n_slots ? s + 1 : -1;
++        }
++        for (int c = 0; c < n_class; ++c) {
++            head[c] = -1;
++            tail[c] = -1;
++        }
++        head[0]  = 0;
++        tail[0]  = n_slots - 1;
++        n_filled = 0;
++        std::fill(list_of.begin(), list_of.end(), 0);
++        for (int32_t * slots : slot_map) {
++            if (slots != nullptr) {
++                std::fill(slots, slots + n_expert, empty);
++            }
++        }
++    }
++
+     // move slot s to the most recently used end of list c
+     void move(int32_t s, int c) {
+         const int from = list_of[s];
+@@ -487,9 +515,11 @@ struct moe_cache_reader {
          size_t          size;
      };
  
@@ -815,7 +1089,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  
  #ifdef _WIN32
      using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
-@@ -518,6 +525,7 @@ struct moe_cache_reader {
+@@ -518,6 +548,7 @@ struct moe_cache_reader {
          const uint8_t * src;
          size_t          skew;   // of src in buf
          size_t          n;      // bytes uploaded
@@ -823,7 +1097,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
      };
  
      struct slot {
-@@ -526,12 +534,39 @@ struct moe_cache_reader {
+@@ -526,12 +557,41 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -832,6 +1106,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
 +    using set_pretiled_t     = bool (*)(ggml_tensor * t, const void * data, size_t offset, size_t size);
 +    using pretile_t          = size_t (*)(ggml_type type, int64_t ne0, int64_t ne1, const void * src, void * dst);
 +    using pretile_version_t  = uint32_t (*)(void);
++    using tiled_slice_data_t = void * (*)(ggml_tensor * t, size_t offset);
 +
      struct stage {
          ggml_backend_buffer_ptr buf;
@@ -839,6 +1114,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
          size_t next = 0; // slot of the next piece
 +        tiled_slice_size_t tiled_slice_size = nullptr;
 +        set_pretiled_t     set_pretiled     = nullptr;
++        tiled_slice_data_t tiled_slice_data = nullptr;
      };
  
 +    // LLAMA_MOE_CACHE_TILES: the experts already in the backend's tiled layout, in a side file written once
@@ -863,7 +1139,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
      std::vector<file> files;
      std::unordered_map<ggml_backend_t, stage> stages;
      bool   ok    = true; // false after a failed read, then the uploads read through mmap
-@@ -548,7 +583,8 @@ struct moe_cache_reader {
+@@ -548,7 +608,8 @@ struct moe_cache_reader {
      size_t n_taken = 0;
      bool   stop    = false;
  
@@ -873,7 +1149,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
          size_t align_max = 1;
          for (const auto & m : model.get_mappings()) {
-@@ -562,7 +598,7 @@ struct moe_cache_reader {
+@@ -562,7 +623,7 @@ struct moe_cache_reader {
              const size_t align  = f->read_alignment();
              const bool   direct = f->has_direct_io();
  #endif
@@ -882,7 +1158,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
                  LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
                  continue;
              }
-@@ -582,6 +618,32 @@ struct moe_cache_reader {
+@@ -582,6 +643,32 @@ struct moe_cache_reader {
              LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
              return;
          }
@@ -915,7 +1191,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
          for (ggml_backend_t backend : backends) {
              ggml_backend_dev_t dev = ggml_backend_get_device(backend);
              ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-@@ -592,6 +654,12 @@ struct moe_cache_reader {
+@@ -592,6 +679,12 @@ struct moe_cache_reader {
                  buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                  pad  = align_max;
              }
@@ -928,13 +1204,14 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  #endif
              ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
-@@ -604,6 +672,13 @@ struct moe_cache_reader {
+@@ -604,6 +697,14 @@ struct moe_cache_reader {
              }
              stage & st = stages[backend];
              st.buf = std::move(buf);
 +            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
 +            st.tiled_slice_size = (tiled_slice_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_slice_size");
 +            st.set_pretiled     = (set_pretiled_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensor_pretiled");
++            st.tiled_slice_data = (tiled_slice_data_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_slice_data");
 +            if (pretile == nullptr) {
 +                pretile         = (pretile_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_pretile");
 +                pretile_version = (pretile_version_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pretile_version");
@@ -942,7 +1219,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
              for (int32_t i = 0; i < n_slots; ++i) {
                  st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
              }
-@@ -611,11 +686,11 @@ struct moe_cache_reader {
+@@ -611,11 +712,11 @@ struct moe_cache_reader {
          for (int32_t i = 0; i < n_threads; ++i) {
              workers.emplace_back([this] { worker(); });
          }
@@ -956,7 +1233,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
          LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
  #endif
      }
-@@ -644,6 +719,11 @@ struct moe_cache_reader {
+@@ -644,6 +745,11 @@ struct moe_cache_reader {
          for (const file & f : files) {
              CloseHandle(f.fd);
          }
@@ -968,7 +1245,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
  #endif
      }
  
-@@ -719,6 +799,316 @@ struct moe_cache_reader {
+@@ -719,6 +825,316 @@ struct moe_cache_reader {
          }
      }
  
@@ -1285,7 +1562,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
      // the ranges outside of the mappings with direct I/O are uploaded from their source
      void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
          const auto it = stages.find(backend);
-@@ -733,15 +1123,23 @@ struct moe_cache_reader {
+@@ -733,15 +1149,23 @@ struct moe_cache_reader {
          // the workers are idle between uploads
          pieces.clear();
          for (const range & r : ranges) {
@@ -1310,7 +1587,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
                  const size_t n_read = GGML_PAD(skew + n, f->align);
                  const size_t start  = offs - skew;
                  pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-@@ -786,13 +1184,20 @@ struct moe_cache_reader {
+@@ -786,13 +1210,20 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
@@ -1337,7 +1614,42 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1469,6 +1874,7 @@ struct llama_moe_cache::impl {
+@@ -1030,6 +1461,34 @@ struct llama_moe_cache::impl {
+ 
+     static constexpr int64_t max_batch = 32;
+ 
++    // larger batches on the device too ("large"), when the experts come pre-tiled from the side file (moe_cache_reader::tiles)
++    // and the device's memory can be written while it computes: such a batch uses most experts of every layer, so the bank
++    // holds whole layers instead, expert e of a layer at slot e of a half of the bank, and the next layer is loaded into the
++    // other half while the device computes the current one. A bank of less than two layers has one half and loads no layer ahead
++    // the cached experts of the small ubatches are lost, they are read again one by one after the prompt
++    // LLAMA_MOE_CACHE_LARGE=0 computes the large batches from the host experts, on the CPU
++    struct large_batches {
++        bool    ok       = false;
++        bool    active   = false; // the bank holds layers, not the experts of the lru
++        int32_t n_halves = 1;
++        int32_t half     = 0;     // of the layer that the loader has
++#if defined(__linux__)
++        std::vector<std::vector<const moe_cache_reader::tile_entry *>> tiles; // [layer][tensor]
++        std::vector<uint8_t *> banks; // [tensor] slot 0 of the bank, set at the first large batch
++        std::unique_ptr<llama_moe_layer_loader> loader;
++#endif
++        std::vector<int32_t> map;  // [n_expert] slots of the current layer
++        std::vector<uint8_t> used; // [n_expert]
++
++        size_t  n_layers  = 0;
++        size_t  n_ahead   = 0; // loaded ahead
++        int64_t t_device  = 0; // us waiting for the device
++        int64_t t_storage = 0; // us waiting for the experts
++    } large;
++
++    static constexpr int32_t large_run = 4;   // consecutive experts per read
++    static constexpr int32_t large_min = 192; // tokens, fewer do not use most experts: one expert per read
++
+     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
+     static constexpr int64_t max_in_graph = 8;
+ 
+@@ -1469,6 +1928,7 @@ struct llama_moe_cache::impl {
              // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
              // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
              size_t mapped = 0;
@@ -1345,7 +1657,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
              for (const layer & l : layers) {
                  for (const ggml_tensor * t : l.experts) {
                      if (pins.has(t) || !ggml_backend_buffer_is_host(t->buffer)) {
-@@ -1478,11 +1884,18 @@ struct llama_moe_cache::impl {
+@@ -1478,11 +1938,18 @@ struct llama_moe_cache::impl {
                      for (const auto & m : mappings) {
                          if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                              mapped += ggml_nbytes(t);
@@ -1364,7 +1676,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                  const size_t mem_after     = llama_moe_cache_mem_available();
-@@ -1494,12 +1907,20 @@ struct llama_moe_cache::impl {
+@@ -1494,12 +1961,20 @@ struct llama_moe_cache::impl {
                      mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                  }
                  bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
@@ -1388,7 +1700,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
                  if (direct_io) {
                      std::vector<ggml_backend_t> cache_backends;
                      for (const device & d : devices) {
-@@ -1507,10 +1928,27 @@ struct llama_moe_cache::impl {
+@@ -1507,13 +1982,194 @@ struct llama_moe_cache::impl {
                              cache_backends.push_back(d.backend);
                          }
                      }
@@ -1413,7 +1725,233 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a0
 +                        }
 +                        const char * env_build = getenv("LLAMA_MOE_CACHE_TILES_BUILD");
 +                        reader->open_tiles(env_tiles, env_build != nullptr && atoi(env_build) != 0, experts);
++                        init_large();
 +                    }
++                }
++            }
++        }
++    }
++
++    // see large_batches
++    void init_large() {
++#if defined(__linux__)
++        const char * env = getenv("LLAMA_MOE_CACHE_LARGE");
++        if (env != nullptr && *env != '\0' && atoi(env) == 0) {
++            return;
++        }
++        const char * why = nullptr;
++        if (reader->tiles_fd < 0) {
++            why = "the experts are not read pre-tiled";
++        } else if (groups.size() != 1 || groups[0].dev.ok || n_zero > 0) {
++            why = "layers of several kinds, or lookups that are not all on the host";
++        } else if (groups[0].n_slots < groups[0].lru.n_expert) {
++            why = "the cache does not hold a whole layer";
++        } else if (std::any_of(groups[0].scale_rows.begin(), groups[0].scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
++            why = "the experts have scales";
++        }
++        const group & g = groups[0];
++        size_t stride_max = 0;
++        if (why == nullptr) {
++            const auto & st = reader->stages.at(devices[g.id].backend);
++            if (st.tiled_slice_data == nullptr || st.tiled_slice_size == nullptr) {
++                why = "the device does not take pre-tiled experts while it computes";
++            }
++            large.tiles.resize(layers.size());
++            for (size_t i = 0; i < g.layers.size() && why == nullptr; ++i) {
++                const layer & l = layers[g.layers[i]];
++                for (size_t ip = 0; ip < l.experts.size() && why == nullptr; ++ip) {
++                    const auto te = std::find_if(reader->tiles.begin(), reader->tiles.end(), [&](const auto & t) { return t.w == l.experts[ip]; });
++                    if (te == reader->tiles.end() || st.tiled_slice_size(g.banks[ip]) != te->tiled) {
++                        why = "some experts are not in the pre-tiled file";
++                        break;
++                    }
++                    large.tiles[g.layers[i]].push_back(&*te);
++                    stride_max = std::max(stride_max, te->stride);
                  }
              }
+         }
++        if (why == nullptr) {
++            large.loader = std::make_unique<llama_moe_layer_loader>(moe_cache_reader::n_threads, stride_max*large_run, reader->tiles_align,
++                [this](const llama_moe_layer_loader::job & j) {
++                    // from the model file then, tiled here. The tensor is the number of the layer and of the tensor in it
++                    const ggml_tensor * w = layers[j.tensor/8].experts[j.tensor%8];
++                    for (int32_t k = 0; k < j.n; ++k) {
++                        const size_t n = reader->pretile(w->type, w->ne[0], w->ne[1], (const uint8_t *) w->data + (j.first + k)*w->nb[2], j.dst + k*j.tiled);
++                        GGML_ASSERT(n == j.tiled);
++                    }
++                });
++            if (!large.loader->ok()) {
++                why = "no memory for the reads";
++            }
++        }
++        if (why != nullptr) {
++            large.tiles.clear();
++            large.loader.reset();
++            LLAMA_LOG_WARN("%s: batches of more than %d tokens compute their experts on the CPU: %s\n", __func__, (int) max_batch, why);
++            return;
++        }
++        large.ok       = true;
++        large.n_halves = g.n_slots >= 2*g.lru.n_expert ? 2 : 1;
++        large.map.resize(g.lru.n_expert);
++        LLAMA_LOG_INFO("%s: batches of more than %d tokens compute their experts on the device, %s\n", __func__, (int) max_batch,
++            large.n_halves == 2 ? "the next layer is loaded meanwhile" : "the cache is too small to load the next layer meanwhile");
++#endif
++    }
++
++#if defined(__linux__)
++    // the reads that put layer il into a half of the bank
++    std::vector<llama_moe_layer_loader::job> large_jobs(const group & g, int32_t il, int32_t half, int32_t run) const {
++        const int32_t n_expert = g.lru.n_expert;
++        std::vector<llama_moe_layer_loader::job> jobs;
++        jobs.reserve((size_t) (n_expert/run + 1)*g.banks.size());
++        for (int32_t e = 0; e < n_expert; e += run) {
++            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++                const auto & te = *large.tiles[il][ip];
++                jobs.push_back({ reader->tiles_fd, te.offs + e*te.stride, te.stride, te.tiled, e, std::min(run, n_expert - e),
++                    large.banks[ip] + (size_t) (half*n_expert + e)*te.tiled, (int32_t) (il*8 + ip) });
++            }
++        }
++        return jobs;
++    }
++#endif
++
++    // the copy of the slot map for a large batch: the experts that ids selects are in the bank on return, false if it can't
++    // the device has finished what was queued on it before (the caller has read ids)
++    bool copy_large(ggml_backend_t backend, group & g, int32_t il, ggml_tensor * dst, int64_t n_tokens) {
++#if defined(__linux__)
++        const int32_t n_expert = g.lru.n_expert;
++        if (large.banks.empty()) {
++            const auto & st = reader->stages.at(backend);
++            for (ggml_tensor * bank : g.banks) {
++                uint8_t * data = (uint8_t *) st.tiled_slice_data(bank, 0);
++                GGML_ASSERT(data != nullptr && "the bank of the MoE cache does not take pre-tiled experts after its check");
++                large.banks.push_back(data);
++            }
++        }
++        if (!large.active) {
++            g.lru.clear();
++            large.active = true;
++        }
++
++        size_t n_used = 0;
++        large.used.assign(n_expert, 0);
++        for (int32_t e : ids) {
++            GGML_ASSERT(e >= 0 && e < n_expert);
++            n_used += large.used[e] == 0;
++            large.used[e] = 1;
++        }
++
++        const int32_t run = n_tokens >= large_min ? large_run : 1;
++        const int64_t t0  = ggml_time_us();
++        if (large.loader->layer() != il) {
++            // not loaded ahead: the device is idle, so either half can be written
++            large.loader->start(il, large_jobs(g, il, large.half, run));
++        } else {
++            large.n_ahead++;
++        }
++        large.loader->need(large.used);
++        large.t_storage += ggml_time_us() - t0;
++        large.n_layers++;
++
++        for (int32_t e = 0; e < n_expert; ++e) {
++            large.map[e] = large.half*n_expert + e;
++        }
++        ggml_backend_tensor_set_async(backend, dst, large.map.data(), 0, n_expert*sizeof(int32_t));
++        ggml_backend_synchronize(backend);
++
++        stats_large.misses += n_used;
++        for (const auto * te : large.tiles[il]) {
++            stats_large.bytes += n_used*te->raw;
++        }
++
++        if (large.n_halves == 2) {
++            // the device reads this half from now on, it finished the layer in the other one before this copy
++            large.half = 1 - large.half;
++            const auto it = std::find(g.layers.begin(), g.layers.end(), il);
++            const int32_t next = it + 1 == g.layers.end() ? g.layers.front() : *(it + 1);
++            large.loader->start(next, large_jobs(g, next, large.half, run));
++        } else {
++            // the next layer overwrites this one, after the device has computed it
++            large.loader->cancel();
++        }
++        return true;
++#else
++        GGML_UNUSED(backend);
++        GGML_UNUSED(g);
++        GGML_UNUSED(il);
++        GGML_UNUSED(dst);
++        GGML_UNUSED(n_tokens);
++        return false;
++#endif
++    }
++
++    // the bank goes back to the experts of the lru, which is empty
++    void leave_large() {
++#if defined(__linux__)
++        if (large.active) {
++            large.loader->cancel();
++            large.active = false;
++        }
++#endif
+     }
+ 
+     // the device that caches layer il
+@@ -1563,7 +2219,11 @@ struct llama_moe_cache::impl {
+         for (group & g : groups) {
+             download(g);
+         }
++        leave_large(); // nothing writes to the bank from here on
+         log_stats();
++#if defined(__linux__)
++        large.loader.reset(); // its threads use the bank and the reader, which are destroyed before it
++#endif
+         if (trace != nullptr) {
+             fclose(trace);
+         }
+@@ -1772,8 +2432,9 @@ struct llama_moe_cache::impl {
+ 
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+         // the scheduler only reads host experts, the others always use the cache, even with 0 tokens (no outputs in the last layer)
++        // unless the bank takes whole layers for them, see large_batches
+         const bool host = groups[l.ig].host;
+-        if ((n_tokens == 0 && host) || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
++        if ((n_tokens == 0 && host) || (n_tokens > max_batch && (!large.ok || cpu_part)) || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+             return nullptr;
+         }
+         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
+@@ -1896,6 +2557,7 @@ struct llama_moe_cache::impl {
+         const int64_t n_tokens = ggml_nelements(sel)/n_used;
+ 
+         ids.resize(ggml_nelements(sel));
++        const int64_t t_sync = ggml_time_us();
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
+ 
+@@ -1903,6 +2565,13 @@ struct llama_moe_cache::impl {
+             write_trace(il, n_used);
+         }
+ 
++        if (n_tokens > max_batch) {
++            GGML_ASSERT(large.ok);
++            large.t_device += ggml_time_us() - t_sync;
++            return copy_large(backend, g, il, dst, n_tokens);
++        }
++        leave_large();
++
+         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
+         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+         auto n_cpu = [&](size_t n_miss) {
+@@ -2004,6 +2673,13 @@ struct llama_moe_cache::impl {
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
++#if defined(__linux__)
++        if (large.n_layers > 0) {
++            LLAMA_LOG_INFO("llama_moe_cache: large batches on the device: %zu layers (%zu loaded ahead), waited %.2f s for the device and %.2f s for the experts, %.2f GiB read%s\n",
++                large.n_layers, large.n_ahead, large.t_device/1e6, large.t_storage/1e6, large.loader->bytes/1024.0/1024.0/1024.0,
++                large.loader->n_failed > 0 ? ", some reads failed and took the experts from the model file" : "");
++        }
++#endif
+         if (reader) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
          }

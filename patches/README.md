@@ -40,8 +40,15 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     `src/llama-moe-cache-io.h`; format 2 since Review 25, so a file written before is rewritten once) must
     match the model's expert tensors and the backend's layout version, and the first expert of each tensor must
     equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
-    backend side is four `get_proc_address` functions (`ggml_backend_pretile_version`,
-    `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`).
+    backend side is five `get_proc_address` functions (`ggml_backend_pretile_version`,
+    `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`,
+    `ggml_backend_tiled_slice_data`).
+  - Prompts on the NPU: batches of more than 32 tokens computed their experts on the CPU. With the
+    pre-tiled file they run on the NPU: the bank holds whole layers for them, two when the cache has the
+    slots, and threads of their own read the next layer into one half while the NPU computes the other
+    (`src/llama-moe-cache-load.h`; experts that the batch turns out not to select are skipped). The cached
+    experts are lost, so the first tokens written after such a batch read theirs from storage again.
+    The log says at load whether it is on, or why not; `LLAMA_MOE_CACHE_LARGE=0` turns it off.
 
 - `0002-server-storage-snapshots.patch`: llama-server for a device short of RAM. With
   `LLAMA_SERVER_SNAPSHOT_DIR=<dir>`, the context checkpoints go to storage and the conversations are

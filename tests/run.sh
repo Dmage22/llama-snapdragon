@@ -23,6 +23,12 @@ if [ -f "$here/moe/io_test.cpp" ]; then
   "$out/io_test" "$out" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/moe/load_test.cpp" ]; then
+  echo "== MoE cache: background loader of the large batches"
+  "$CXX" -std=c++17 -O1 -g -pthread ${SANITIZE:-} -I"$L/src" "$here/moe/load_test.cpp" -o "$out/load_test"
+  "$out/load_test" "$out" || fails=$((fails + 1))
+fi
+
 if [ -n "$BIN" ]; then
   echo "== llama-server: snapshots and checkpoints on storage"
   BIN=$(cd "$BIN" && pwd)
