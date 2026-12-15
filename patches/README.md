@@ -57,6 +57,11 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     stay pre-tiled weights. A small graph's plan is checked against the part left for it; if it needs
     more, or the buffer is reallocated, the extra cache is dropped. `LLAMA_MOE_CACHE_SPARE=0` turns it
     off; the load log says how many slots it adds.
+    The compute buffer alone can be too small: it takes the experts of a layer (257 slots, 450 MiB on
+    Qwen4-35B-A3B), and llama-server's has 363 MiB in all, since it keeps logits for one token a slot and
+    not for the whole batch as llama-completion does. `LLAMA_MOE_CACHE_SPARE_MIB` (default 0) allows a
+    buffer of its own, up to that size, for what does not fit. The log (`-lv 4` in the server) says how
+    much of the compute buffer the small batches use.
 
 - `0002-server-storage-snapshots.patch`: llama-server for a device short of RAM. With
   `LLAMA_SERVER_SNAPSHOT_DIR=<dir>`, the context checkpoints go to storage and the conversations are
