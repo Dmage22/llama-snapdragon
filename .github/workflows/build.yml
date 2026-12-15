@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: llama.cpp branch, tag or commit (the patches in patches/ are made against 261cd49c)
-        default: 261cd49cda06bcecb74380acc9c6565a22fd0a79
+        description: llama.cpp branch, tag or commit (the patches in patches/ are made against 0da2b846)
+        default: 0da2b846c5ab3a009f8ee022e065c95a3c4f4ac4
       release:
         description: the pre-release to publish to; its tag is moved to the commit built, so it must not be a branch's name
         default: streaming-build

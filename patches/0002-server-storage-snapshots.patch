@@ -1,5 +1,5 @@
 diff --git a/common/common.cpp b/common/common.cpp
-index 5cd1fcb..9bc9b5f 100644
+index 5cd1fcbb909126651d7bc81702917ca3c1f69794..9bc9b5fda478f9ae75542e12e330612c8affd4d9 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -2434,7 +2434,26 @@ size_t common_prompt_checkpoint::size() const {
@@ -64,7 +64,7 @@ index 5cd1fcb..9bc9b5f 100644
  
  void common_prompt_checkpoint::clear_dft() {
 diff --git a/common/common.h b/common/common.h
-index 84b507d..8c9bf77 100644
+index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..8c9bf772a5b251905658a2e20a26a7cc0d37fbdd 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -12,6 +12,7 @@
@@ -91,7 +91,7 @@ index 84b507d..8c9bf77 100644
  
      bool empty() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..1c3100a 100644
+index 5fddbbf48eae3efc10135ff545a0d01578a783d7..1c3100a4ad7849b2b7a055df4dcb86680163c303 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -35,6 +35,11 @@
