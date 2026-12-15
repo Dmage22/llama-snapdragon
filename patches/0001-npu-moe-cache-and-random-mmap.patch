@@ -768,7 +768,7 @@ index 0000000000000000000000000000000000000000..ed8943f21bcda64265cada96226d6eaa
 +}
 +#endif
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..325bb0ba370448f60f0b1dd4b6b7c543e2ff287c 100644
+index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..3cd24c92251693753e030c545e2577a034d56f74 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -4,11 +4,13 @@
@@ -1310,28 +1310,34 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..325bb0ba370448f60f0b1dd4b6b7c543
                  const size_t n_read = GGML_PAD(skew + n, f->align);
                  const size_t start  = offs - skew;
                  pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
-@@ -786,13 +1184,18 @@ struct moe_cache_reader {
+@@ -786,13 +1184,20 @@ struct moe_cache_reader {
                  }
              }
              if (p.buf != nullptr && state[i] == 1) {
 -                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+-                slot & s = st.slots[(st.next + i) % st.slots.size()];
+-                if (s.event) {
+-                    ggml_backend_event_record(s.event, backend);
 +                if (p.n_tiled > 0) {
++                    // the bytes are in place when this returns: the slot is free again, without an event. An event here
++                    // would be one more batch on the device, which the next pre-tiled write waits for (its flush)
 +                    const bool res = st.set_pretiled(p.dst, p.buf + p.skew, p.dst_offs, p.n);
 +                    GGML_ASSERT(res && "pre-tiled write refused after its check");
 +                } else {
 +                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-+                }
-                 slot & s = st.slots[(st.next + i) % st.slots.size()];
-                 if (s.event) {
-                     ggml_backend_event_record(s.event, backend);
++                    slot & s = st.slots[(st.next + i) % st.slots.size()];
++                    if (s.event) {
++                        ggml_backend_event_record(s.event, backend);
++                    }
++                    s.busy = true;
                  }
-                 s.busy = true;
+-                s.busy = true;
 -                bytes += p.n;
 +                bytes += p.n_tiled > 0 ? p.n_tiled : p.n;
              } else {
                  ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
              }
-@@ -1469,6 +1872,7 @@ struct llama_moe_cache::impl {
+@@ -1469,6 +1874,7 @@ struct llama_moe_cache::impl {
              // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
              // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
              size_t mapped = 0;
@@ -1339,7 +1345,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..325bb0ba370448f60f0b1dd4b6b7c543
              for (const layer & l : layers) {
                  for (const ggml_tensor * t : l.experts) {
                      if (pins.has(t) || !ggml_backend_buffer_is_host(t->buffer)) {
-@@ -1478,11 +1882,18 @@ struct llama_moe_cache::impl {
+@@ -1478,11 +1884,18 @@ struct llama_moe_cache::impl {
                      for (const auto & m : mappings) {
                          if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                              mapped += ggml_nbytes(t);
@@ -1358,7 +1364,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..325bb0ba370448f60f0b1dd4b6b7c543
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                  const size_t mem_after     = llama_moe_cache_mem_available();
-@@ -1494,12 +1905,20 @@ struct llama_moe_cache::impl {
+@@ -1494,12 +1907,20 @@ struct llama_moe_cache::impl {
                      mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                  }
                  bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
@@ -1382,7 +1388,7 @@ index 4c55b69b90506bc40cdb570f814cfbb65fcd2846..325bb0ba370448f60f0b1dd4b6b7c543
                  if (direct_io) {
                      std::vector<ggml_backend_t> cache_backends;
                      for (const device & d : devices) {
-@@ -1507,10 +1926,27 @@ struct llama_moe_cache::impl {
+@@ -1507,10 +1928,27 @@ struct llama_moe_cache::impl {
                              cache_backends.push_back(d.backend);
                          }
                      }
