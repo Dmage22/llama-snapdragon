@@ -16,6 +16,8 @@ parts build and run anywhere:
   dropped, nothing written after a cancel or the next start, and the fallback for a failed read. Clean
   under the address and thread sanitizers (`SANITIZE=-fsanitize=thread`; not on Termux, where the thread
   sanitizer crashes).
+- `moe/place_test.cpp` (patch 0001): where the banks of the spare slots go (`src/llama-moe-cache-place.h`):
+  against every placement of random blocks, and the phone's own sizes.
 - `server/snapshots_test.py` (patch 0002): llama-server's snapshots and checkpoints on storage
   (`LLAMA_SERVER_SNAPSHOT_DIR`), against a CPU build of the patched llama-server and two tiny random
   hybrid MoE models (`test-llama-archs -a qwen35moe -o`, 8 MB each: recurrent layers, so checkpoints

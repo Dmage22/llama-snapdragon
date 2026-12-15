@@ -29,6 +29,12 @@ if [ -f "$here/moe/load_test.cpp" ]; then
   "$out/load_test" "$out" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/moe/place_test.cpp" ]; then
+  echo "== MoE cache: placement of the spare slots"
+  "$CXX" -std=c++17 -O1 ${SANITIZE:-} -I"$L/src" "$here/moe/place_test.cpp" -o "$out/place_test"
+  "$out/place_test" || fails=$((fails + 1))
+fi
+
 if [ -n "$BIN" ]; then
   echo "== llama-server: snapshots and checkpoints on storage"
   BIN=$(cd "$BIN" && pwd)
