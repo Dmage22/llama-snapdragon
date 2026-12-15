@@ -24,6 +24,10 @@ parts build and run anywhere:
   are made as with the phone's Qwen4) run with the phone's flags (`--cache-ram 0 --no-kv-unified`).
   Each case starts its own server on a fresh folder.
 
+- `exl3/` (patch 0003): the EXL3 decode measurement. `exl3_check.c` checks the reference decoder and the
+  emulations of the NPU kernels against vectors ExLlamaV3's GPU kernel made (`gen_vectors.py`, PC); the
+  kernels themselves run on the phone (`exl3-npu-test`). See [exl3/README.md](exl3/README.md).
+
 What none of them covers: anything on the NPU itself (the tiled writes, `set_tensor_pretiled`, the
 device copy), the reader's threads and direct I/O against a real model, and the tiles file build.
 Those are checked on the phone.

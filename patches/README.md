@@ -105,3 +105,11 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     the snapshot; a model file replaced while the server sleeps drops them all at the wake. (Index
     format 3: the snapshots of builds before it are dropped once, at the first start.)
   - The slot save and restore tasks now share `slot_save_file`/`slot_load_file` with the snapshots.
+
+- `0003-exl3-npu-decode-test.patch`: a measurement, not a feature. Adds `htp_iface_exl3_test` to the DSP
+  library (a FastRPC method outside the op queue, `htp/exl3-test.c`, `htp/exl3-ref.h`, `htp/exl3-test.h`)
+  and the Android tool `exl3-npu-test`: decodes ExLlamaV3's EXL3 trellis weights (`mul1` codebook) on the
+  NPU with HVX, alone and fused with an int8 GEMV, checks every value against vectors made on a PC by
+  ExLlamaV3's own kernel and times it. Answers whether EXL3's smaller experts (1.14 MiB at 3.17 bpw
+  against 1.75 MiB IQ4_XS) could be worth a loader. Nothing in the inference path changes. See
+  `tests/exl3/README.md`.

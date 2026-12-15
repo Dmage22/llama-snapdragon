@@ -35,6 +35,13 @@ if [ -f "$here/moe/place_test.cpp" ]; then
   "$out/place_test" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/exl3/exl3_check.c" ] && [ -n "${EXL3_VECTORS:-}" ]; then
+  echo "== EXL3 decode reference against ExLlamaV3's vectors"
+  CC=${CC:-$(command -v gcc || command -v clang || command -v cc)}
+  "$CC" -std=c99 -O2 -Wall -Werror -I"$L/ggml/src/ggml-hexagon/htp" "$here/exl3/exl3_check.c" -o "$out/exl3_check"
+  "$out/exl3_check" "$EXL3_VECTORS" || fails=$((fails + 1))
+fi
+
 if [ -n "$BIN" ]; then
   echo "== llama-server: snapshots and checkpoints on storage"
   BIN=$(cd "$BIN" && pwd)
