@@ -40,15 +40,23 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     `src/llama-moe-cache-io.h`; format 2 since Review 25, so a file written before is rewritten once) must
     match the model's expert tensors and the backend's layout version, and the first expert of each tensor must
     equal what the backend makes of it now; otherwise the experts are tiled on upload as before. The
-    backend side is five `get_proc_address` functions (`ggml_backend_pretile_version`,
+    backend side is six `get_proc_address` functions (`ggml_backend_pretile_version`,
     `ggml_backend_pretile`, `ggml_backend_tiled_slice_size`, `ggml_backend_set_tensor_pretiled`,
-    `ggml_backend_tiled_slice_data`).
+    `ggml_backend_tiled_slice_data`, `ggml_backend_lend_buffer`).
   - Prompts on the NPU: batches of more than 32 tokens computed their experts on the CPU. With the
     pre-tiled file they run on the NPU: the bank holds whole layers for them, two when the cache has the
     slots, and threads of their own read the next layer into one half while the NPU computes the other
     (`src/llama-moe-cache-load.h`; experts that the batch turns out not to select are skipped). The cached
     experts are lost, so the first tokens written after such a batch read theirs from storage again.
     The log says at load whether it is on, or why not; `LLAMA_MOE_CACHE_LARGE=0` turns it off.
+  - More cache while writing, in memory that is already there: the compute buffer is sized for a prompt's
+    batch (1.3 GiB at `-ub 1024`) and a token's graph uses little of it. The last layers get a cache of
+    their own in the rest for batches of up to 32 tokens; a prompt overwrites it and it starts empty
+    after. The idea is ggml-org/llama.cpp#33473 by gaugarg-nv (CUDA, the banks as tensors of the graphs);
+    here the backend lays a second, weights buffer over each chunk of the compute buffer, so the experts
+    stay pre-tiled weights. A small graph's plan is checked against the part left for it; if it needs
+    more, or the buffer is reallocated, the extra cache is dropped. `LLAMA_MOE_CACHE_SPARE=0` turns it
+    off; the load log says how many slots it adds.
 
 - `0002-server-storage-snapshots.patch`: llama-server for a device short of RAM. With
   `LLAMA_SERVER_SNAPSHOT_DIR=<dir>`, the context checkpoints go to storage and the conversations are
