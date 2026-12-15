@@ -62,5 +62,8 @@ token, so the decode must stay well under that (≥ 10 G weights/s leaves it a m
 the budget). Mode 0 shows the raw decode rate, mode 2 how much HVX buys over the scalar unit. The
 MHz column is the thread's cycles over the DSP timer, that is the clock the test actually got.
 
-Status: PC checks pass for all 14 cases (3 real matrices, 11 random rates). Phone results: see
-`docs/galaxy-z-fold8.md` once measured.
+Status: PC checks pass for all 14 cases (3 real matrices, 11 random rates). Phone (Galaxy Z Fold 8,
+2026-12-15): all values correct, fused GEMV 2.5 G weights/s on one thread, 12.6 on six; the numbers and
+what they mean are in `docs/galaxy-z-fold8.md`. Known small things: `exl3-npu-test.cpp` has an unused
+variable `tb` (a warning in the build log); the fused GEMV's work units (column groups × kt slices)
+don't always divide over the threads (down_proj on 6 threads).

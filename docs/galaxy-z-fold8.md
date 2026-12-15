@@ -73,6 +73,39 @@ with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1`. Setting `GGML_VK_DISABLE_F16=1` cr
 - Samsung keeps Termux on 4 cores (the `moderate` cpuset) while it's in the background and gives it
   all 8 while it's on screen. 6 threads generated faster than 8.
 
+## EXL3 decode on the NPU (2026-12-15, patch 0003, release `exl3-npu-test`)
+
+Could ExLlamaV3's EXL3 format (QTIP-style trellis, `mul1` codebook) replace the GGUF experts of the
+streamed MoE model? Its experts are smaller (Qwen4-35B-A3B: 1.14 MiB at 3.17 bpw, 0.95 at 2.65,
+against 1.75 MiB IQ4_XS/Q4_K), but every weight has to be decoded: a 16-bit window of a bit ring times a
+constant, the value in the product's byte sum. `exl3-npu-test` (`tests/exl3/README.md`) measured that
+on this phone, in a FastRPC call of its own, with the backend's burst power vote. Every value was
+correct: 14 cases (layer 0 expert 0 of `turboderp/Qwen4-35B-A3B-exl3` at 3.17 bpw, and random tiles at
+every rate 1–8, 1.5, 2.5, 3.5), three modes, 1/2/4/6 threads, 0 failures. The DSP reported 10
+hardware threads, 8 HVX units, 8 MiB VTCM, and ran at 2.06–2.11 GHz on one thread, 1.8–2.0 on six.
+
+One 2048 × 512 expert matrix (1,048,576 weights, 384 KiB packed), G weights/s:
+
+| mode | 1 thread | 2 | 4 | 6 |
+|---|---|---|---|---|
+| HVX decode to byte sums | 3.37 (311 µs) | 6.65 | 12.6 | 17.1 (61 µs) |
+| HVX decode fused with int8 GEMV | 2.50 (419 µs) | 4.90 | 9.05 | 12.6 (83 µs) |
+| scalar C on the DSP | 0.10 (10.1 ms) | 0.20 | 0.35 | 0.48 |
+| scalar C on one CPU core | 0.12 (8.5 ms) | | | |
+
+The rate makes no difference (the same work per weight at 1 and 8 bits). The `down_proj` matrix
+(512 × 2048) ran the fused GEMV at 9.2 G/s on 6 threads: its 8 work units don't divide over 6 threads.
+
+What it means for the streamed model: a token runs 8 experts × 48 layers × 3 matrices ≈ 1.2 G weights,
+so this first kernel would spend about 108 ms per token on 6 threads (134 on 4) decoding and
+multiplying, against the ~185 ms a token takes today in all. That is too much to pay for reading
+35 % less from storage, as it stands. But the kernel is a first version: 0.83 cycles per weight on
+one thread where the instruction count allows roughly 0.2 (it reads two vectors and does five vector
+ops per 32 weights, with table lookups, a branch and one accumulator chain per column in between), so
+3–4× is plausible from unrolling the positions, hoisting the shared word loads and keeping several
+accumulators in flight. Also unmeasured: what the backend's own IQ4_XS expert matmul costs per token
+now, which is the number the fused GEMV has to beat. Both are the next steps if the format is pursued.
+
 ## Not measured
 
 Power and temperature: `/sys/class/power_supply/battery` is permission-denied from Termux on this
