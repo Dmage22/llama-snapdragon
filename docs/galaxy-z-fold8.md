@@ -96,15 +96,21 @@ One 2048 × 512 expert matrix (1,048,576 weights, 384 KiB packed), G weights/s:
 The rate makes no difference (the same work per weight at 1 and 8 bits). The `down_proj` matrix
 (512 × 2048) ran the fused GEMV at 9.2 G/s on 6 threads: its 8 work units don't divide over 6 threads.
 
-What it means for the streamed model: a token runs 8 experts × 48 layers × 3 matrices ≈ 1.2 G weights,
-so this first kernel would spend about 108 ms per token on 6 threads (134 on 4) decoding and
-multiplying, against the ~185 ms a token takes today in all. That is too much to pay for reading
-35 % less from storage, as it stands. But the kernel is a first version: 0.83 cycles per weight on
-one thread where the instruction count allows roughly 0.2 (it reads two vectors and does five vector
-ops per 32 weights, with table lookups, a branch and one accumulator chain per column in between), so
-3–4× is plausible from unrolling the positions, hoisting the shared word loads and keeping several
-accumulators in flight. Also unmeasured: what the backend's own IQ4_XS expert matmul costs per token
-now, which is the number the fused GEMV has to beat. Both are the next steps if the format is pursued.
+What it means for the streamed model: a token runs 8 experts × 40 layers × 3 matrices ≈ 1.0 G weights,
+so this first kernel would spend about 90 ms per token on 6 threads decoding and multiplying. (This
+page first said 48 layers and 108 ms.) The backend's own expert matmul, measured the same day with
+its op profiler (`GGML_HEXAGON_PROFILE=1 … -v`) in llama-server, takes **12.6 ms per token**: gate+up
+(IQ4_XS, one fused op a layer) 191 µs, 88 G weights/s; down (Q4_K) 124 µs, 68 G weights/s; 8 threads.
+Gate+up waits for memory most of the time (its threads compute 25 % of it, at ~47 GB/s).
+
+Smaller experts also save storage reads: an estimated ~35 ms per token at 3.17 bpw, from the cache's
+measured hit rates. So the fused kernel breaks even near 48 ms per token, about 2× faster than this
+version, before the format's Hadamard transforms and scales, which this test leaves out. The kernel
+is a first version: 0.83 cycles per weight on one thread where the instruction count allows roughly
+0.2 (it reads two vectors and does five vector ops per 32 weights, with table lookups, a branch and one
+accumulator chain per column in between). Unrolling the positions, hoisting the shared word loads and
+keeping several accumulators in flight are the next steps if the format is pursued. Q3_K experts
+(3.44 bpw), which the backend already runs, promise a similar saving without a new kernel, at some quality.
 
 ## Not measured
 

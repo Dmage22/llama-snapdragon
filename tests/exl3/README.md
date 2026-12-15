@@ -56,10 +56,10 @@ CPU too).
 
 ## Reading the numbers
 
-The decision figure is mode 1 (fused GEMV) in G weights/s with 4 threads. One token of Qwen4-35B-A3B
-runs 8 experts × 48 layers × 3 matrices ≈ 1.2 G weights; at 5.4 tok/s the phone has about 185 ms per
-token, so the decode must stay well under that (≥ 10 G weights/s leaves it a modest share; ≤ 3 would eat
-the budget). Mode 0 shows the raw decode rate, mode 2 how much HVX buys over the scalar unit. The
+The decision figure is mode 1 (fused GEMV) in G weights/s. One token of Qwen4-35B-A3B runs 8 experts ×
+40 layers × 3 matrices ≈ 1.0 G weights. The backend's own expert matmul takes 12.6 ms for them on the
+Fold 8, and the smaller experts would save an estimated ~35 ms of storage reads, so the fused GEMV
+pays from about 21 G weights/s (48 ms). Mode 0 shows the raw decode rate, mode 2 how much HVX buys over the scalar unit. The
 MHz column is the thread's cycles over the DSP timer, that is the clock the test actually got.
 
 Status: PC checks pass for all 14 cases (3 real matrices, 11 random rates). Phone (Galaxy Z Fold 8,
