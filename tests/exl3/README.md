@@ -30,6 +30,13 @@ What is here:
   backend does, runs every case and mode, compares every value with the vectors and prints
   microseconds per run, G weights/s and the DSP clock it saw. Nothing in the inference path changes.
 
+- The unrolled kernel (`htp/exl3-fast.h`, rates 2-5 bits; modes 3 and 4 of the tool): one shift, one
+  `vmpyie` and one `vrmpyacc` per 32 weights, every index and shift a compile-time constant. Mode 3 is
+  mode 1's work with it; mode 4 runs 24 copies of the matrix from DDR, as a layer's experts are, where
+  modes 0-3 read one matrix that stays in the L2 cache. `exl3_fastcheck.c` runs the same kernel source
+  on any CPU (`hvx-emu/` stands in for the HVX intrinsics) against the vectors:
+  `clang -O1 -I hvx-emu -I <llama.cpp>/ggml/src/ggml-hexagon/htp exl3_fastcheck.c -o f && ./f exl3-vectors.bin`.
+
 ## Running
 
 PC, once (needs the tabbyAPI venv or any Python with `exllamav3` ≥ 1.7 and CUDA):
@@ -50,7 +57,7 @@ file next to it:
 LD_LIBRARY_PATH=$B/lib ADSP_LIBRARY_PATH=$B/lib $B/bin/exl3-npu-test exl3-vectors.bin -o exl3-results.tsv --cpu
 ```
 
-Options: `-c <case>`, `-m 0,1,2` (modes), `-t 1,4` (DSP threads), `-r <repeats>`, `-p 0` (leave the
+Options: `-c <case>`, `-m 0,1,2` (modes, also 3 and 4), `-t 1,4` (DSP threads), `-n 24` (copies in mode 4), `-r <repeats>`, `-p 0` (leave the
 DSP clocks alone instead of the backend's burst vote), `--cpu` (time the scalar decoder on the phone's
 CPU too).
 

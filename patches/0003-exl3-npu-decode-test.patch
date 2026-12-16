@@ -31,6 +31,116 @@ index 4bbf00d34e9f7f64524ba2072aafd5f75b1aff05..1cb9391ddef6ed814e821981a62396e3
  )
  
  target_compile_definitions(${HTP_LIB} PRIVATE
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-fast.h b/ggml/src/ggml-hexagon/htp/exl3-fast.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b575320f3e78e75403c53e53227dad9f255c3173
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/exl3-fast.h
+@@ -0,0 +1,104 @@
++// The fused EXL3 decode + int8 GEMV, unrolled per rate (exl3-test.c's first version reads a table per position).
++//
++// The maths is exl3-ref.h's. Per 32 weights it needs one shift, one vmpyie and one vrmpyacc:
++//  - a 16-bit window of the ring lies either inside word w[i1], or inside the 32 bits that start half a word
++//    earlier, d[i1] = lo16(w[i1 - 1]) : hi16(w[i1]), which five to eleven positions share;
++//  - vmpyie multiplies by the low half of each word only, so the window's upper neighbours need no mask.
++// Every index and shift is a compile-time constant once the loop over the 256 positions is unrolled.
++#ifndef EXL3_FAST_H
++#define EXL3_FAST_H
++
++#include "hexagon_protos.h"
++#include "hexagon_types.h"
++
++#include "exl3-ref.h"
++
++#define EXL3_INLINE static inline __attribute__((always_inline))
++
++// Every this many ring words the compiler may not move loads across: all hoisted together they spill the
++// accumulators, all kept in place they leave packets half empty.
++#ifndef EXL3_ORDER_EVERY
++#define EXL3_ORDER_EVERY (bits <= 2 ? 3 : 4)
++#endif
++
++// x replicated into the four bytes of a word, for vrmpy
++EXL3_INLINE int32_t exl3_xrep(int8_t x) { return (int32_t) ((uint32_t) (uint8_t) x * 0x01010101u); }
++
++// acc[c] += sum over tile rows kt of x * bytesum, for one column group (32 tiles side by side).
++// gw: the group's words, words32 vectors a tile row; xrep: 16 * n_kt replicated x.
++EXL3_INLINE void exl3_gemv_rows(const HVX_Vector * restrict gw, const int32_t * restrict xrep, int n_kt, int32_t * part, const int bits, const int hb) {
++    const int        words = exl3_words32(bits, hb);
++    const HVX_Vector mult  = Q6_V_vsplat_R((int32_t) EXL3_MULT);
++    const HVX_Vector rot   = Q6_V_vsplat_R(16);
++    HVX_Vector       acc[16];
++#pragma clang loop unroll(full)
++    for (int c = 0; c < 16; ++c) {
++        acc[c] = Q6_V_vzero();
++    }
++    for (int kt = 0; kt < n_kt; ++kt, gw += words, xrep += 16) {
++        HVX_Vector w = gw[words - 1];  // the ring's last word comes before its first
++        HVX_Vector d = w;
++        int        have = -1;
++#pragma clang loop unroll(full)
++        for (int t = 0; t < 256; ++t) {
++            const int e     = exl3_state_end(bits, hb, t);
++            const int i1    = ((e - 1) >> 5) % words;
++            const int shift = (-e) & 31;
++            const int m     = t & 7, q = t >> 3;
++            const int r     = (q & 3) * 2 + (m & 1) + ((m & 2) << 2);
++            const int c     = (q >> 2) + ((m & 4) << 1);
++            if (i1 != have) {
++                const HVX_Vector prev = w;
++                if (i1 % EXL3_ORDER_EVERY == 0) {
++                    __asm__ volatile("" ::: "memory");
++                }
++                w    = gw[i1];
++                d    = Q6_Vh_vshuffe_VhVh(prev, Q6_Vuw_vrotr_VuwVuw(w, rot));
++                have = i1;
++            }
++            HVX_Vector s;
++            if (shift == 0) {
++                s = w;
++            } else if (shift < 16) {
++                s = Q6_Vuw_vlsr_VuwR(w, shift);
++            } else if (shift == 16) {
++                s = d;
++            } else {
++                s = Q6_Vuw_vlsr_VuwR(d, shift - 16);
++            }
++            acc[c] = Q6_Vw_vrmpyacc_VwVubRb(acc[c], Q6_Vw_vmpyie_VwVuh(mult, s), xrep[r]);
++        }
++    }
++#pragma clang loop unroll(full)
++    for (int c = 0; c < 16; ++c) {
++        ((HVX_Vector *) part)[c] = acc[c];
++    }
++}
++
++typedef void (*exl3_gemv_fn)(const HVX_Vector * gw, const int32_t * xrep, int n_kt, int32_t * part);
++
++#define EXL3_GEMV_RATE(NAME, BITS, HB)                                                                                       \
++    static __attribute__((noinline)) void exl3_gemv_##NAME(const HVX_Vector * gw, const int32_t * xrep, int n_kt, int32_t * part) { \
++        exl3_gemv_rows(gw, xrep, n_kt, part, BITS, HB);                                                                      \
++    }
++EXL3_GEMV_RATE(2, 2, 0)
++EXL3_GEMV_RATE(2h, 2, 1)
++EXL3_GEMV_RATE(3, 3, 0)
++EXL3_GEMV_RATE(3h, 3, 1)
++EXL3_GEMV_RATE(4, 4, 0)
++EXL3_GEMV_RATE(5, 5, 0)
++
++// the rates an expert of a 2.2-5 bpw model uses; NULL for the others
++static inline exl3_gemv_fn exl3_gemv_for(int bits, int hb) {
++    switch (bits * 2 + hb) {
++        case 4: return exl3_gemv_2;
++        case 5: return exl3_gemv_2h;
++        case 6: return exl3_gemv_3;
++        case 7: return exl3_gemv_3h;
++        case 8: return exl3_gemv_4;
++        case 10: return exl3_gemv_5;
++        default: return NULL;
++    }
++}
++
++#endif // EXL3_FAST_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ref.h b/ggml/src/ggml-hexagon/htp/exl3-ref.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..2e3b0334a09a734b4fb3f71a700ed445f90fab93
@@ -247,10 +357,10 @@ index 0000000000000000000000000000000000000000..2e3b0334a09a734b4fb3f71a700ed445
 +#endif // EXL3_REF_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-test.c b/ggml/src/ggml-hexagon/htp/exl3-test.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d033e3c6014
+index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e24175a48a
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-test.c
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,490 @@
 +// EXL3 decode test on the Hexagon NPU: the DSP side of htp_iface_exl3_test (htp_iface.idl).
 +//
 +// A measurement harness, outside the inference path: it takes EXL3 (ExLlamaV3, turboderp-org/exllamav3,
@@ -275,7 +385,9 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +#include "hexagon_types.h"
 +
 +#include "exl3-ref.h"
++#include "exl3-fast.h"
 +#include "exl3-test.h"
++#include "hex-utils.h"
 +#include "htp_iface.h"
 +
 +#define EXL3_MAX_THREADS 8
@@ -308,7 +420,10 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +    struct exl3_test_req req;
 +    uint8_t *            data;      // 128-byte aligned copy of the weights
 +    int8_t *             x;
-+    int32_t *            partial;   // GEMV: [n_cg * kt_slices][16][32]
++    int32_t *            partial;   // GEMV: [copies * n_cg * kt_slices][16][32]
++    int32_t *            xrep;      // x replicated for the unrolled kernel
++    exl3_gemv_fn         fast;
++    size_t               copy_bytes; // distance between the copies of the weights
 +    void *               stacks[EXL3_MAX_THREADS];
 +    exl3_pos             tab[256];
 +    uint8_t              order[16][16];
@@ -379,6 +494,37 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +    }
 +}
 +
++// The unrolled kernel over tile rows kt0..kt1 of column group cg of one copy. From DDR the rows are
++// fetched into L2 two blocks ahead (16-24 KB each, so that eight threads' blocks fit the cache).
++#define EXL3_FETCH_ROWS 8
++static void exl3_fast_unit(const struct exl3_shared * sh, int copy, int cg, int kt0, int kt1, int32_t * part) {
++    const size_t    row = (size_t) sh->words32 * 128;
++    const uint8_t * gw  = sh->data + (size_t) copy * sh->copy_bytes + (size_t) (cg * (int) sh->req.tiles_k) * row;
++    if (sh->req.mode != EXL3_MODE_GEMV_STREAM) {
++        sh->fast((const HVX_Vector *) (gw + (size_t) kt0 * row), sh->xrep + kt0 * 16, kt1 - kt0, part);
++        return;
++    }
++    HVX_Vector * total = (HVX_Vector *) part;
++    int32_t      block[16 * 32] __attribute__((aligned(128)));
++    for (int c = 0; c < 16; ++c) {
++        total[c] = Q6_V_vzero();
++    }
++    for (int kt = kt0; kt < kt1; kt += EXL3_FETCH_ROWS) {
++        const int n = (kt1 - kt < EXL3_FETCH_ROWS) ? kt1 - kt : EXL3_FETCH_ROWS;
++        for (int ahead = (kt == kt0 ? 0 : 2); ahead <= 2; ++ahead) {
++            const int f = kt + ahead * EXL3_FETCH_ROWS;
++            if (f < kt1) {
++                const int fn = (kt1 - f < EXL3_FETCH_ROWS) ? kt1 - f : EXL3_FETCH_ROWS;
++                hex_l2fetch(gw + (size_t) f * row, 128, 128, (uint32_t) (fn * sh->words32));
++            }
++        }
++        sh->fast((const HVX_Vector *) (gw + (size_t) kt * row), sh->xrep + kt * 16, n, block);
++        for (int c = 0; c < 16; ++c) {
++            total[c] = Q6_Vw_vadd_VwVw(total[c], ((const HVX_Vector *) block)[c]);
++        }
++    }
++}
++
 +// Scalar baseline: the stored tile form, decoded by the reference code, u16 sums [k][n].
 +static void exl3_scalar_rows(const struct exl3_shared * sh, int kt0, int kt1) {
 +    const int  tb   = exl3_tile_bytes((int) sh->req.bits, (int) sh->req.hb);
@@ -429,6 +575,21 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +                    const int kt0 = s * per < tk ? s * per : tk;
 +                    const int kt1 = (kt0 + per < tk) ? kt0 + per : tk;
 +                    exl3_hvx_gemv_unit(sh, cg, kt0, kt1, sh->partial + (size_t) u * 512);
++                }
++                break;
++            }
++            case EXL3_MODE_GEMV_FAST:
++            case EXL3_MODE_GEMV_STREAM: {
++                const int tk    = (int) sh->req.tiles_k;
++                const int per   = (tk + sh->kt_slices - 1) / sh->kt_slices;
++                const int units = sh->n_cg * sh->kt_slices;
++                for (int u = tid; u < units * (int) sh->req.copies; u += nth) {
++                    const int copy = u / units;
++                    const int cg   = (u % units) / sh->kt_slices;
++                    const int s    = (u % units) % sh->kt_slices;
++                    const int kt0  = s * per < tk ? s * per : tk;
++                    const int kt1  = (kt0 + per < tk) ? kt0 + per : tk;
++                    exl3_fast_unit(sh, copy, cg, kt0, kt1, sh->partial + (size_t) u * 512);
 +                }
 +                break;
 +            }
@@ -496,12 +657,15 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +    qurt_thread_t                threads[EXL3_MAX_THREADS];
 +    uint64_t                     k, n, out_bytes, t0, t1;
 +    int                          tb, nth, prio, started;
++    const int                    fast = r->mode == EXL3_MODE_GEMV_FAST || r->mode == EXL3_MODE_GEMV_STREAM;
++    const int                    gemv = fast || r->mode == EXL3_MODE_GEMV_HVX;
 +
-+    if (r->magic != EXL3_TEST_MAGIC || r->version != EXL3_TEST_VERSION || r->mode > EXL3_MODE_DECODE_SCALAR ||
++    if (r->magic != EXL3_TEST_MAGIC || r->version != EXL3_TEST_VERSION || r->mode > EXL3_MODE_GEMV_STREAM ||
++        r->copies < 1 || r->copies > EXL3_TEST_MAX_COPIES || (r->copies > 1 && r->mode != EXL3_MODE_GEMV_STREAM) ||
 +        r->bits < 1 || r->bits > 8 || r->hb > 1 || (r->hb && r->bits > 3) || r->tiles_k < 1 || r->tiles_n < 1 ||
 +        r->n_threads < 1 || r->n_threads > EXL3_MAX_THREADS || r->repeats < 1 ||
 +        (uint64_t) r->data_off + r->data_bytes > (uint64_t) req_len ||
-+        (r->mode == EXL3_MODE_GEMV_HVX && (uint64_t) r->x_off + r->x_bytes > (uint64_t) req_len)) {
++        (gemv && (uint64_t) r->x_off + r->x_bytes > (uint64_t) req_len)) {
 +        return EXL3_STATUS_BAD_REQ;
 +    }
 +
@@ -509,7 +673,7 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +    sh->words32 = tb / 4;
 +    if ((uint64_t) r->data_bytes != (uint64_t) r->tiles_k * r->tiles_n * (uint64_t) tb ||
 +        (r->mode != EXL3_MODE_DECODE_SCALAR && r->tiles_n % 32) ||
-+        (r->mode == EXL3_MODE_GEMV_HVX && r->x_bytes != 16 * r->tiles_k)) {
++        (gemv && r->x_bytes != 16 * r->tiles_k)) {
 +        return EXL3_STATUS_SHAPE;
 +    }
 +    sh->n_cg      = (int) (r->tiles_n / 32);
@@ -519,13 +683,24 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +        while (sh->n_cg * sh->kt_slices < (int) r->n_threads && sh->kt_slices < (int) r->tiles_k) {
 +            sh->kt_slices++;
 +        }
++    } else if (fast) {
++        sh->fast = exl3_gemv_for((int) r->bits, (int) r->hb);
++        if (!sh->fast) {
++            return EXL3_STATUS_RATE;
++        }
++        // whole units for every thread
++        while ((sh->n_cg * sh->kt_slices * (int) r->copies) % (int) r->n_threads && sh->kt_slices < (int) r->tiles_k) {
++            sh->kt_slices++;
++        }
 +    }
 +
 +    k = 16ull * r->tiles_k;
 +    n = 16ull * r->tiles_n;
 +    switch (r->mode) {
 +        case EXL3_MODE_DECODE_HVX: out_bytes = (uint64_t) sh->n_groups * 256 * 128; break;
-+        case EXL3_MODE_GEMV_HVX:   out_bytes = n * 4; break;
++        case EXL3_MODE_GEMV_HVX:
++        case EXL3_MODE_GEMV_FAST:
++        case EXL3_MODE_GEMV_STREAM: out_bytes = n * 4; break;
 +        default:                   out_bytes = k * n * 2; break;
 +    }
 +    if (EXL3_TEST_OUT_OFF + out_bytes > (uint64_t) rsp_len) {
@@ -537,18 +712,25 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +    exl3_pos_table((int) r->bits, (int) r->hb, sh->tab);
 +    exl3_col_order(sh->tab, sh->order);
 +
-+    sh->data = (uint8_t *) memalign(128, r->data_bytes);
++    sh->copy_bytes = ((size_t) r->data_bytes + 127) & ~(size_t) 127;
++    sh->data       = (uint8_t *) memalign(128, sh->copy_bytes * r->copies);
 +    if (!sh->data) {
 +        return EXL3_STATUS_NOMEM;
 +    }
-+    memcpy(sh->data, req_buf + r->data_off, r->data_bytes);
-+    if (r->mode == EXL3_MODE_GEMV_HVX) {
++    for (uint32_t c = 0; c < r->copies; ++c) {
++        memcpy(sh->data + c * sh->copy_bytes, req_buf + r->data_off, r->data_bytes);
++    }
++    if (gemv) {
 +        sh->x       = (int8_t *) malloc(r->x_bytes);
-+        sh->partial = (int32_t *) memalign(128, (size_t) sh->n_cg * sh->kt_slices * 512 * sizeof(int32_t));
-+        if (!sh->x || !sh->partial) {
++        sh->partial = (int32_t *) memalign(128, (size_t) r->copies * sh->n_cg * sh->kt_slices * 512 * sizeof(int32_t));
++        sh->xrep    = (int32_t *) malloc(r->x_bytes * sizeof(int32_t));
++        if (!sh->x || !sh->partial || !sh->xrep) {
 +            return EXL3_STATUS_NOMEM;
 +        }
 +        memcpy(sh->x, req_buf + r->x_off, r->x_bytes);
++        for (uint32_t i = 0; i < r->x_bytes; ++i) {
++            sh->xrep[i] = exl3_xrep(sh->x[i]);
++        }
 +    }
 +
 +    nth  = (int) r->n_threads;
@@ -604,7 +786,13 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +        return (uint32_t) sh->error;
 +    }
 +
-+    if (r->mode == EXL3_MODE_GEMV_HVX) {
++    if (gemv) {
++        const size_t one = (size_t) sh->n_cg * sh->kt_slices * 512;
++        for (uint32_t c = 1; c < r->copies; ++c) {
++            if (memcmp(sh->partial, sh->partial + c * one, one * sizeof(int32_t))) {
++                return EXL3_STATUS_COPY;
++            }
++        }
 +        // acc[n] from the partial sums of the kt slices: n = (cg * 32 + lane) * 16 + c
 +        int32_t * acc = (int32_t *) (void *) sh->out;
 +        for (int cg = 0; cg < sh->n_cg; ++cg) {
@@ -654,6 +842,7 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +            free(sh->stacks[i]);
 +        }
 +        free(sh->partial);
++        free(sh->xrep);
 +        free(sh->x);
 +        free(sh->data);
 +        free(sh);
@@ -664,10 +853,10 @@ index 0000000000000000000000000000000000000000..104a81abd1b695e4ba5c309fabda6d03
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-test.h b/ggml/src/ggml-hexagon/htp/exl3-test.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8233ff138377ba46a04cd2331f455549a454244
+index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e84341833
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-test.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,67 @@
 +// Request and response of htp_iface_exl3_test (htp_iface.idl), the EXL3 decode test on the NPU. Both
 +// are plain little-endian structs followed by a payload, so the host tool and the DSP share this file.
 +// This is a measurement harness, not part of the inference path: it decodes EXL3 (ExLlamaV3) trellis
@@ -678,14 +867,18 @@ index 0000000000000000000000000000000000000000..b8233ff138377ba46a04cd2331f45554
 +#include <stdint.h>
 +
 +#define EXL3_TEST_MAGIC   0x3358454Cu  // "LEX3"
-+#define EXL3_TEST_VERSION 1u
++#define EXL3_TEST_VERSION 2u
 +#define EXL3_TEST_OUT_OFF 128u         // the response payload starts here
 +
 +enum exl3_test_mode {
 +    EXL3_MODE_DECODE_HVX    = 0,  // HVX: byte sums of every weight, u32, lane-interleaved [group][t][lane]
 +    EXL3_MODE_GEMV_HVX      = 1,  // HVX: fused decode + int8 GEMV, int32 acc[n] = sum_k x[k] * bytesum(k, n)
 +    EXL3_MODE_DECODE_SCALAR = 2,  // plain C on the DSP's scalar unit: u16 sums [k][n] (speed baseline)
++    EXL3_MODE_GEMV_FAST     = 3,  // mode 1 with the unrolled kernel (exl3-fast.h), 2-5 bits; same output
++    EXL3_MODE_GEMV_STREAM   = 4,  // mode 3 over `copies` copies of the matrix a run, read from DDR (more than
++                                  // the L2 cache holds), as a layer's experts are; every copy is checked
 +};
++#define EXL3_TEST_MAX_COPIES 64u
 +
 +enum exl3_test_status {
 +    EXL3_STATUS_OK        = 0,
@@ -695,6 +888,8 @@ index 0000000000000000000000000000000000000000..b8233ff138377ba46a04cd2331f45554
 +    EXL3_STATUS_NOMEM     = 4,
 +    EXL3_STATUS_THREAD    = 5,
 +    EXL3_STATUS_HVX_LOCK  = 6,
++    EXL3_STATUS_RATE      = 7,  // no unrolled kernel for this rate
++    EXL3_STATUS_COPY      = 8,  // a copy's result differs from the first one's
 +};
 +
 +struct exl3_test_req {
@@ -712,6 +907,7 @@ index 0000000000000000000000000000000000000000..b8233ff138377ba46a04cd2331f45554
 +    uint32_t data_bytes;  // tiles_k * tiles_n * exl3_tile_bytes
 +    uint32_t x_off;       // int8 x[16 * tiles_k], GEMV mode only
 +    uint32_t x_bytes;
++    uint32_t copies;      // EXL3_MODE_GEMV_STREAM: matrices a run, 1..EXL3_TEST_MAX_COPIES; else 1
 +};
 +
 +struct exl3_test_rsp {
@@ -743,15 +939,15 @@ index 6e3390ba198225e5ef04cc819ba2a217e2e3461f..cbeb4f9bf5f0796e0b787df675b4f812
  #endif /* HTP_IDL */
 diff --git a/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp b/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506fe456d53
+index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a2852d75490
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,354 @@
 +// exl3-npu-test: runs the EXL3 decode test kernels on the Hexagon NPU (htp_iface_exl3_test, see
 +// htp/exl3-test.c) against vectors made on a PC by ExLlamaV3 (llama-snapdragon tests/exl3/), checks
 +// every value and times the work. A measurement tool, not part of inference.
 +//
-+//   exl3-npu-test <vectors.bin> [-c <case>] [-m 0,1,2] [-t 1,4] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]
++//   exl3-npu-test <vectors.bin> [-c <case>] [-m 0,1,2,3,4] [-t 1,4] [-n <copies>] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]
 +//
 +// Needs libggml-hexagon.so and the libggml-htp-v*.so skels of the same build on the library path, like
 +// llama-server does (LD_LIBRARY_PATH and ADSP_LIBRARY_PATH set to the build's lib/).
@@ -885,9 +1081,8 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +    uint32_t hw_threads, hw_hvx, arch;
 +};
 +
-+static run_result run_case(remote_handle64 h, const vec_case & c, int mode, int threads, int repeats, int power) {
++static run_result run_case(remote_handle64 h, const vec_case & c, int mode, int threads, int repeats, int power, int copies) {
 +    run_result res = {};
-+    const int tb = exl3_tile_bytes(c.bits, c.hb);
 +    const int k = 16 * c.tiles_k, n = 16 * c.tiles_n;
 +
 +    std::vector<uint8_t> data;
@@ -912,6 +1107,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +    req.n_threads = (uint32_t) threads;
 +    req.repeats   = (uint32_t) repeats;
 +    req.power     = (uint32_t) power;
++    req.copies    = mode == EXL3_MODE_GEMV_STREAM ? (uint32_t) copies : 1;
 +    req.data_off  = 128;
 +    req.data_bytes = (uint32_t) data.size();
 +    req.x_off     = (uint32_t) (128 + ((data.size() + 127) & ~(size_t) 127));
@@ -925,7 +1121,9 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +    size_t out_bytes = 0;
 +    switch (mode) {
 +        case EXL3_MODE_DECODE_HVX:    out_bytes = (size_t) c.tiles_k * (c.tiles_n / 32) * 256 * 128; break;
-+        case EXL3_MODE_GEMV_HVX:      out_bytes = (size_t) n * 4; break;
++        case EXL3_MODE_GEMV_HVX:
++        case EXL3_MODE_GEMV_FAST:
++        case EXL3_MODE_GEMV_STREAM:   out_bytes = (size_t) n * 4; break;
 +        default:                      out_bytes = (size_t) k * n * 2; break;
 +    }
 +    std::vector<uint8_t> rsp_buf(EXL3_TEST_OUT_OFF + out_bytes + 128, 0);
@@ -957,7 +1155,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +        for (size_t i = 0; i < sums.size(); ++i) {
 +            res.mismatches += sums[i] != c.sums[i];
 +        }
-+    } else if (mode == EXL3_MODE_GEMV_HVX) {
++    } else if (mode != EXL3_MODE_DECODE_SCALAR) {
 +        for (int i = 0; i < n; ++i) {
 +            int32_t v;
 +            memcpy(&v, out + (size_t) i * 4, 4);
@@ -989,7 +1187,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +
 +int main(int argc, char ** argv) {
 +    if (argc < 2) {
-+        fprintf(stderr, "usage: %s <vectors.bin> [-c <case>] [-m 0,1,2] [-t 1,4] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]\n", argv[0]);
++        fprintf(stderr, "usage: %s <vectors.bin> [-c <case>] [-m 0,1,2,3,4] [-t 1,4] [-n <copies>] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]\n", argv[0]);
 +        return 2;
 +    }
 +    const char * vec_path = argv[1];
@@ -997,6 +1195,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +    std::vector<int> modes = { 0, 1, 2 };
 +    std::vector<int> threads = { 1, 4 };
 +    int repeats = 0;  // 0: pick by size
++    int copies = 24;  // the stream mode: a layer runs 8 experts of 3 matrices a token
 +    int power = 1;
 +    const char * out_path = nullptr;
 +    bool cpu = false;
@@ -1005,6 +1204,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +        if (a == "-c" && i + 1 < argc) only_case = argv[++i];
 +        else if (a == "-m" && i + 1 < argc) modes = parse_list(argv[++i]);
 +        else if (a == "-t" && i + 1 < argc) threads = parse_list(argv[++i]);
++        else if (a == "-n" && i + 1 < argc) copies = atoi(argv[++i]);
 +        else if (a == "-r" && i + 1 < argc) repeats = atoi(argv[++i]);
 +        else if (a == "-p" && i + 1 < argc) power = atoi(argv[++i]);
 +        else if (a == "-o" && i + 1 < argc) out_path = argv[++i];
@@ -1047,7 +1247,7 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +        }
 +    }
 +
-+    static const char * mode_names[] = { "decode-hvx", "gemv-hvx", "decode-scalar" };
++    static const char * mode_names[] = { "decode-hvx", "gemv-hvx", "decode-scalar", "gemv-fast", "gemv-stream" };
 +    int failures = 0;
 +    for (const vec_case & c : cases) {
 +        if (!only_case.empty() && c.name != only_case) {
@@ -1062,18 +1262,24 @@ index 0000000000000000000000000000000000000000..fecaf85bcb6eb23b5fd7cb5326583506
 +            printf("  CPU scalar decode: %.2f ms (%.2f G weights/s) %s\n", ms, weights / ms / 1e6, ok ? "ok" : "WRONG");
 +        }
 +        for (int mode : modes) {
++            if (mode < 0 || mode > EXL3_MODE_GEMV_STREAM) {
++                continue;
++            }
 +            for (int th : threads) {
 +                int reps = repeats ? repeats : (weights >= 1e6 ? 10 : 50);
 +                if (mode == EXL3_MODE_DECODE_SCALAR) {
 +                    reps = repeats ? repeats : 2;
 +                }
-+                const run_result r = run_case(h, c, mode, th, reps, power);
++                const run_result r = run_case(h, c, mode, th, reps, power, copies);
++                if (r.status == EXL3_STATUS_RATE) {
++                    break;  // no unrolled kernel for this rate
++                }
 +                if (r.status != EXL3_STATUS_OK) {
 +                    printf("  %-13s %d thr: DSP status %u\n", mode_names[mode], th, r.status);
 +                    failures++;
 +                    continue;
 +                }
-+                const double gps = weights / r.usec_per_run / 1e3;
++                const double gps = weights * (mode == EXL3_MODE_GEMV_STREAM ? copies : 1) / r.usec_per_run / 1e3;
 +                printf("  %-13s %d thr: %9.1f us/run  %6.2f G weights/s  %5.0f MHz  %s%s\n", mode_names[mode], th,
 +                       r.usec_per_run, gps, r.mhz, r.ok ? "ok" : "WRONG", r.ok ? "" : (" (" + std::to_string(r.mismatches) + " mismatches)").c_str());
 +                failures += !r.ok;
