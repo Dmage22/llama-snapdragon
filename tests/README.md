@@ -64,6 +64,6 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   `-w <name> -x dense-ref/<name>.bin` then compare ggml's CPU reference, and the NPU if there is one, with them.
   `emu/build.sh` builds the NPU's operations for the CPU (x86 or arm64) with their threads, DMA and matrix unit
   emulated; `run exl3.gguf [experts|dense]` compares them with the reference under every order the transfers may
-  complete in. It found the one mix-up of the expert pipeline's buffers before the code ever ran on a phone, and two
+  complete in (`EMU_SPAD=0`: without the DDR scratch, so that the one-row paths fall back to VTCM). It found the one mix-up of the expert pipeline's buffers before the code ever ran on a phone, and two
   of the dense path's: a ring item read after its slot had been recycled, and an output staging area reused while a
   DMA still read it.

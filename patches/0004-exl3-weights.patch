@@ -1765,10 +1765,10 @@ index 000000000..46d42da45
 +#endif // EXL3_KERNELS_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.c b/ggml/src/ggml-hexagon/htp/exl3-ops.c
 new file mode 100644
-index 000000000..d4dc53aff
+index 000000000..c965b4cee
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-ops.c
-@@ -0,0 +1,870 @@
+@@ -0,0 +1,892 @@
 +// MUL_MAT_ID with EXL3 experts, and MUL_MAT with an EXL3 weight. The weights are used as they are stored
 +// (ggml-exl3.h): no repacking on the host.
 +//
@@ -1814,7 +1814,7 @@ index 000000000..d4dc53aff
 +    HVX_Vector      svh[EXL3_MAX_NV];       // * k_inv / sqrt(128), lane order, of the groups at hand
 +    HVX_Vector      x[2][EXL3_MAX_KV];
 +    HVX_Vector      xh[2][EXL3_MAX_KV];
-+    HVX_Vector      xrep[2 * EXL3_MAX_KV];
++    HVX_Vector      xrep[2 * EXL3_MAX_KV];  // staging of the HMX paths; x' of the HVX ones is in cached memory if there is room
 +    HVX_Vector      acc[32], part[16];
 +    HVX_Vector      y[2][EXL3_MAX_NV];
 +    struct exl3_had had;
@@ -1881,17 +1881,27 @@ index 000000000..d4dc53aff
 +    }
 +}
 +
++// The one-row kernels read x' (each value four times, see exl3_quant) with scalar loads, some twenty a tile row. Those
++// bypass the caches in VTCM and were most of a block's time there, so x' lies in the context's DDR scratch instead: two
++// rows of k words a thread. NULL without room for it, then x' stays in the thread's VTCM.
++static HVX_Vector * exl3_xrep_alloc(struct htp_ops_context * octx, uint32_t k, uint32_t nth) {
++    return (HVX_Vector *) htp_ddr_spad_alloc(octx, (size_t) nth * 2 * k * 4);
++}
++static inline HVX_Vector * exl3_xrep_of(HVX_Vector * xrep, struct exl3_scratch * s, uint32_t k, unsigned int i) {
++    return xrep ? xrep + (size_t) i * 2 * (k / 32) : s->xrep;
++}
++
 +// x' of s->x[0] under the scales at sc (fp16, as stored), in int8 rows for the one-row kernels
-+static void exl3_make_x(struct exl3_scratch * s, uint32_t k, const uint8_t * sc) {
++static void exl3_make_x(struct exl3_scratch * s, uint32_t k, const uint8_t * sc, HVX_Vector * xrep) {
 +    exl3_scales(sc, k, EXL3_HAD_SCALE, s->suh);
 +    memcpy(s->suh_raw, sc, (size_t) k * 2);
 +    const float amax = exl3_had_natural(&s->had, s->x[0], s->suh, s->xh[0], (int) k);
-+    exl3_quant(s->xh[0], (int) k, amax, 0, s->xrep, &s->xq);
++    exl3_quant(s->xh[0], (int) k, amax, 0, xrep, &s->xq);
 +}
 +
 +// y' = sum over the blocks of one column group, read one by one through next(); then y = H y' * q * svh -> o
 +typedef const uint8_t * (*exl3_next_fn)(void * stream);
-+static void exl3_decode_group(struct exl3_scratch * s, const struct exl3_kernels * kern, uint32_t k, uint32_t per_cg,
++static void exl3_decode_group(struct exl3_scratch * s, const HVX_Vector * xrep, const struct exl3_kernels * kern, uint32_t k, uint32_t per_cg,
 +                              exl3_next_fn next, void * stream, const HVX_Vector * svh, HVX_Vector * o) {
 +    const struct exl3_xq * xq = &s->xq;
 +    for (int i = 0; i < 16 * xq->rows; ++i) {
@@ -1899,7 +1909,7 @@ index 000000000..d4dc53aff
 +    }
 +    for (uint32_t b = 0; b < per_cg; ++b) {
 +        const HVX_Vector * gw = (const HVX_Vector *) next(stream);
-+        const int32_t *    xr = (const int32_t *) s->xrep + b * EXL3_BLOCK_ROWS * 16;
++        const int32_t *    xr = (const int32_t *) xrep + b * EXL3_BLOCK_ROWS * 16;
 +        if (xq->rows == 1) {
 +            kern->one(gw, xr, EXL3_BLOCK_ROWS, (int32_t *) s->part);
 +            for (int i = 0; i < 16; ++i) {
@@ -1998,6 +2008,7 @@ index 000000000..d4dc53aff
 +    struct exl3_kernels             kern;
 +    struct htp_exl3_vtcm            at;
 +    uint8_t *                       vtcm;
++    HVX_Vector *                    xrep;              // x' of the token path's threads, see exl3_xrep_alloc
 +    uint32_t                        k, n, tiles_k, n_cg, per_cg;
 +    size_t                          sb;                // bytes of one group's scales
 +    size_t                          scales_offs;       // of group 0's, in a slice
@@ -2068,6 +2079,7 @@ index 000000000..d4dc53aff
 +    if (ith >= op->n_units) {
 +        return;
 +    }
++    HVX_Vector * xrep = exl3_xrep_of(op->xrep, s, op->k, ith);
 +    exl3_had_init(&s->had);
 +
 +    struct exl3_src src = { op, th->dma_q, op->vtcm + op->at.ring + (size_t) ith * HTP_EXL3_RING * op->at.block, ith, nth,
@@ -2086,12 +2098,12 @@ index 000000000..d4dc53aff
 +            exl3_scales(sc + cg * op->sb + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh + cg * 16);
 +        }
 +        exl3_read_row(op->act->type, op->k, exl3_src_next(&src), s->x[0]);
-+        exl3_make_x(s, op->k, sc);
++        exl3_make_x(s, op->k, sc, xrep);
 +
 +        // an expert is one matrix, so its groups share their suh (ggml-exl3.h); only the dense paths look at each
 +        // group's. The scales item sc is recycled with the ring once the blocks stream, so nothing reads it past here.
 +        for (uint32_t cg = 0; cg < op->n_cg; ++cg) {
-+            exl3_decode_group(s, &op->kern, op->k, op->per_cg, exl3_src_next, &src, s->svh + cg * 16, s->y[0] + cg * 16);
++            exl3_decode_group(s, xrep, &op->kern, op->k, op->per_cg, exl3_src_next, &src, s->svh + cg * 16, s->y[0] + cg * 16);
 +        }
 +        // the row written for the unit before has left y[1]: the items of this one were read after it
 +        exl3_write_groups(op->dst->type, s->y[0], op->n_cg, s->y[1]);
@@ -2312,7 +2324,11 @@ index 000000000..d4dc53aff
 +        exl3_batches(&op, n_as);
 +    }
 +    if (op.n_units) {
-+        work_queue_run(octx->ctx->hvx_queue, exl3_token_thread, &op, hex_smin(octx->n_hvx, op.n_units));
++        const uint32_t nth  = hex_smin(octx->n_hvx, op.n_units);
++        const size_t   mark = octx->ddr_spad_used;
++        op.xrep = exl3_xrep_alloc(octx, op.k, nth);
++        work_queue_run(octx->ctx->hvx_queue, exl3_token_thread, &op, nth);
++        htp_ddr_spad_restore(octx, mark);
 +    }
 +    return HTP_STATUS_OK;
 +}
@@ -2327,6 +2343,7 @@ index 000000000..d4dc53aff
 +    struct exl3_kernels        kern;
 +    struct htp_exl3_dense_vtcm at;
 +    uint8_t *                  vtcm;
++    HVX_Vector *               xrep;              // x' of the HVX path's threads, see exl3_xrep_alloc
 +    uint32_t                   k, n, tiles_k, n_cg, per_cg, n_rows;
 +    size_t                     sb;                // bytes of one group's scales
 +    size_t                     scales_offs;       // of group 0's
@@ -2396,6 +2413,7 @@ index 000000000..d4dc53aff
 +    if (ith >= n_units) {
 +        return;
 +    }
++    HVX_Vector * xrep = exl3_xrep_of(op->xrep, s, op->k, ith);
 +    exl3_had_init(&s->had);
 +    s->x_of = 0;
 +
@@ -2416,11 +2434,11 @@ index 000000000..d4dc53aff
 +            exl3_read_row(op->act->type, op->k, xr, s->x[0]);
 +        }
 +        if (s->x_of != r + 1 || !exl3_same((const HVX_Vector *) sc, s->suh_raw, op->k / 64)) {
-+            exl3_make_x(s, op->k, sc);
++            exl3_make_x(s, op->k, sc, xrep);
 +            s->x_of = r + 1;
 +        }
 +        exl3_scales(sc + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh);
-+        exl3_decode_group(s, &op->kern, op->k, op->per_cg, exl3_dsrc_next, &src, s->svh, s->y[0]);
++        exl3_decode_group(s, xrep, &op->kern, op->k, op->per_cg, exl3_dsrc_next, &src, s->svh, s->y[0]);
 +        // the group written for the unit before has left y[1]: the items of this one were read after it
 +        exl3_write_groups(op->dst->type, s->y[0], 1, s->y[1]);
 +        exl3_dma(th->dma_q, exl3_dense_row(op->dst, r) + (dma_addr_t) cg * op->y_bytes, EXL3_PTR(s->y[1]), op->y_bytes);
@@ -2621,7 +2639,11 @@ index 000000000..d4dc53aff
 +    if (kparams->n_hmx) {
 +        exl3_dense_hmx(&op, nth);
 +    } else {
-+        work_queue_run(octx->ctx->hvx_queue, exl3_dense_token_thread, &op, hex_smin(nth, op.n_rows * op.n_cg));
++        const uint32_t n    = hex_smin(nth, op.n_rows * op.n_cg);
++        const size_t   mark = octx->ddr_spad_used;
++        op.xrep = exl3_xrep_alloc(octx, op.k, n);
++        work_queue_run(octx->ctx->hvx_queue, exl3_dense_token_thread, &op, n);
++        htp_ddr_spad_restore(octx, mark);
 +    }
 +    return HTP_STATUS_OK;
 +}

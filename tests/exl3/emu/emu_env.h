@@ -36,8 +36,11 @@ struct hmx_queue_desc { hmx_queue_func func; void * data; };
 typedef struct { pthread_t t; struct hmx_queue_desc d; int n; } emu_hq; typedef emu_hq * hmx_queue_t;
 static inline struct hmx_queue_desc hmx_queue_make_desc(hmx_queue_func f, void * d) { struct hmx_queue_desc r = { f, d }; return r; }
 bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d); struct hmx_queue_desc hmx_queue_pop(hmx_queue_t q);
-struct htp_context { work_queue_t hvx_queue; hmx_queue_t hmx_queue; uint8_t * vtcm_base; size_t vtcm_size; };
-struct htp_ops_context { struct htp_context * ctx; int32_t kernel_params[32]; const struct htp_tensor * src[8]; const struct htp_tensor * dst; uint32_t n_hvx; };
+struct htp_context { work_queue_t hvx_queue; hmx_queue_t hmx_queue; uint8_t * vtcm_base; size_t vtcm_size; void * ddr_spad_base; size_t ddr_spad_size; };
+struct htp_ops_context { struct htp_context * ctx; int32_t kernel_params[32]; const struct htp_tensor * src[8]; const struct htp_tensor * dst; uint32_t n_hvx; size_t ddr_spad_used; };
+// the context's DDR scratch, as in htp-ctx.h
+static inline void * htp_ddr_spad_alloc(struct htp_ops_context * o, size_t size) { const size_t a = (size + 127u) & ~(size_t) 127u; if (!o->ctx->ddr_spad_base || a > o->ctx->ddr_spad_size - o->ddr_spad_used) return NULL; void * p = (uint8_t *) o->ctx->ddr_spad_base + o->ddr_spad_used; o->ddr_spad_used += a; return p; }
+static inline void htp_ddr_spad_restore(struct htp_ops_context * o, size_t mark) { o->ddr_spad_used = mark; }
 // the fields exl3-ops.c reads, named as in matmul-ops.h
 struct htp_mm_kernel_params { uint8_t kernel_type, flags, glu_op, norm_w_idx, n_hmx, n_hvx, n_act_hvx, n_prefetch, n_weights, scale_mask; uint16_t scale_mode; uint32_t m_chunk; };
 struct mmid_row_mapping { uint32_t i1, i2; };

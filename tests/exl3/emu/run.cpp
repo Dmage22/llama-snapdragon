@@ -22,7 +22,7 @@ static uint8_t * emu_alloc(size_t s) { return (uint8_t *) _aligned_malloc(s, 409
 static void emu_free(void * p) { _aligned_free(p); }
 #else
 #include <stdlib.h>
-static uint8_t * emu_alloc(size_t s) { return (uint8_t *) aligned_alloc(4096, (s + 4095) & ~(size_t) 4095); }
+static uint8_t * emu_alloc(size_t s) { void * p = nullptr; return posix_memalign(&p, 4096, (s + 4095) & ~(size_t) 4095) ? nullptr : (uint8_t *) p; }  // Termux has no aligned_alloc
 static void emu_free(void * p) { free(p); }
 #endif
 extern "C" void emu_mpy(const void * act, const void * w, int tiles) { const emu_f16 * a = (const emu_f16 *) act, * b = (const emu_f16 *) w;
@@ -37,7 +37,10 @@ extern "C" hmx_queue_desc hmx_queue_pop(hmx_queue_t q) { static htp_thread_t th;
 
 static const size_t VTCM_BUDGET = (8u << 20) - 128;  // the Fold 8's, less the guard
 static emu_wq wq; static emu_hq hq;
-static htp_context make_ctx(size_t vtcm, unsigned seed) { for (int i = 0; i < 8; i++) { wq.th[i] = { (unsigned) i, &wq.q[i], nullptr }; wq.q[i].seed = i + seed; wq.q[i].max = 0; wq.q[i].push = wq.q[i].pop = 0; } htp_context hc = { &wq, &hq, emu_alloc(vtcm), vtcm }; memset(hc.vtcm_base, 0xff, vtcm); return hc; }
+// EMU_SPAD=<bytes>: the size of the DDR scratch (the NPU's is 512 KiB); 0 = none, then x' stays in VTCM
+static size_t spad_size() { static const size_t n = getenv("EMU_SPAD") ? strtoull(getenv("EMU_SPAD"), nullptr, 10) : 512 * 1024; return n; }
+static uint8_t * spad() { static uint8_t * p = spad_size() ? emu_alloc(spad_size()) : nullptr; if (p) memset(p, 0xff, spad_size()); return p; }
+static htp_context make_ctx(size_t vtcm, unsigned seed) { for (int i = 0; i < 8; i++) { wq.th[i] = { (unsigned) i, &wq.q[i], nullptr }; wq.q[i].seed = i + seed; wq.q[i].max = 0; wq.q[i].push = wq.q[i].pop = 0; } htp_context hc = { &wq, &hq, emu_alloc(vtcm), vtcm, spad(), spad_size() }; memset(hc.vtcm_base, 0xff, vtcm); return hc; }
 static void fill_tensor(htp_tensor & t, const ggml_tensor * g, const void * data, int type) { t = {}; t.data = (uint64_t) (uintptr_t) data; t.type = type; for (int i = 0; i < 4; i++) { t.ne[i] = g->ne[i]; t.nb[i] = g->nb[i]; } }
 // errors of the op's rows against the reference's: over all, and the worst row
 static void errors(const uint8_t * ya, bool f16, const float * yr, int64_t rows, int n, double * all, double * worst) { double e = 0, s = 0; *worst = 0;
@@ -67,7 +70,7 @@ int main(int argc, char ** argv) {
             htp_context hc = make_ctx(lay.size, T); htp_ops_context oc = {}; oc.ctx = &hc; oc.n_hvx = nth; oc.src[0] = &tw; oc.src[1] = &tx; oc.src[2] = &ti; oc.dst = &ty; auto * kp = (htp_mm_kernel_params *) oc.kernel_params; kp->n_hvx = nth; kp->n_hmx = rows;
             htp_mmid_mapping m = {}; m.ids_data = (int32_t *) ids->data; std::vector<uint32_t> cnt(E); std::vector<mmid_row_mapping> mr;
             if (rows) { m.mapping_stride = T; mr.resize((size_t) E * T); for (int t = 0; t < T; t++) for (int i = 0; i < U; i++) { int e = m.ids_data[t * U + i]; if (e >= 0) mr[e * T + cnt[e]++] = { (uint32_t) i, (uint32_t) t }; } m.matrix_row_counts = cnt.data(); m.matrix_rows = mr.data(); }
-            const int st = exl3_matmul_id(&oc, &m); double e, wr; errors(ya, f16, (const float *) y->data, (int64_t) U * T, n, &e, &wr); const unsigned mx = dma_check(bad);
+            const int st = exl3_matmul_id(&oc, &m); double e, wr; errors(ya, f16, (const float *) y->data, (int64_t) U * T, n, &e, &wr); const unsigned mx = dma_check(bad); if (oc.ddr_spad_used) { printf("DDR scratch not given back\n"); bad++; }
             const bool ok = st == HTP_STATUS_OK && wr < 0.05; bad += !ok; if (!ok || (emu_mode == 0 && nth == 8)) printf("%-28s %3d tokens %d threads %s mode %d: status %d error %.5f worst %.5f, VTCM %.2f MB, DMA depth %u %s\n", name, T, nth, f16 ? "f16" : "f32", emu_mode, st, e, wr, lay.size / 1048576.0, mx, ok ? "ok" : "WRONG");
             emu_free(xa); emu_free(ya); emu_free(hc.vtcm_base); ggml_free(ctx);
         }
@@ -87,7 +90,7 @@ int main(int argc, char ** argv) {
             htp_tensor tw, tx, ty; fill_tensor(tw, W, W->data, W->type); fill_tensor(tx, x, xa, f16); tx.nb[1] = k * es; tx.nb[2] = tx.nb[1] * T; tx.nb[3] = tx.nb[2] * n3; fill_tensor(ty, y, ya, f16); ty.nb[1] = n * es; ty.nb[2] = ty.nb[1] * T; ty.nb[3] = ty.nb[2] * n3;
             const bool hmx = rows > HTP_EXL3_DENSE_TOKENS; const uint32_t cgr = hmx ? htp_exl3_dense_cg_round(k, n, k2, nth, VTCM_BUDGET) : 0; const auto lay = htp_exl3_dense_layout(k, n, k2, nth, hmx, cgr);
             htp_context hc = make_ctx(lay.size, T + 7); htp_ops_context oc = {}; oc.ctx = &hc; oc.n_hvx = nth; oc.src[0] = &tw; oc.src[1] = &tx; oc.dst = &ty; auto * kp = (htp_mm_kernel_params *) oc.kernel_params; kp->n_hvx = nth; kp->n_hmx = hmx; kp->m_chunk = cgr;
-            const int st = exl3_matmul(&oc); double e, wr; errors(ya, f16, (const float *) y->data, rows, n, &e, &wr); const unsigned mx = dma_check(bad);
+            const int st = exl3_matmul(&oc); double e, wr; errors(ya, f16, (const float *) y->data, rows, n, &e, &wr); const unsigned mx = dma_check(bad); if (oc.ddr_spad_used) { printf("DDR scratch not given back\n"); bad++; }
             const bool ok = st == HTP_STATUS_OK && wr < 0.05 && (!hmx || cgr > 0); bad += !ok; if (!ok || (emu_mode == 0 && nth == 8)) printf("%-28s %3d rows x%d %d threads %s mode %d: status %d error %.5f worst %.5f, VTCM %.2f MB (%u groups a round), DMA depth %u %s\n", name, T, n3, nth, f16 ? "f16" : "f32", emu_mode, st, e, wr, lay.size / 1048576.0, cgr, mx, ok ? "ok" : "WRONG");
             fflush(stdout); emu_free(xa); emu_free(ya); emu_free(hc.vtcm_base); ggml_free(ctx);
         }

@@ -130,7 +130,8 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     matrices). The CPU has a plain reference (`ggml-cpu/exl3.c`): 2e-6 from ExLlamaV3's own forward on the experts,
     1e-3 from its fp16 reconstruction of the dense matrices (the rounding is its).
   - Hexagon (v79 and up): `htp/exl3-ops.c`. Experts with one token are decoded while they are multiplied (HVX, x in
-    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens. A
+    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens. The int8 rows
+    lie in the context's DDR scratch, not in VTCM: the kernel reads them with scalar loads, which bypass the caches there. A
     dense matrix with one or two rows goes the HVX way, a (row, column group) a unit; with more rows, rounds of up to
     four column groups that share their input scales are decoded into HMX tiles once and multiplied by the rows in
     chunks of 32.
