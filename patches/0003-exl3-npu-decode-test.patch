@@ -20,17 +20,1002 @@ index 6fd4dfdda0b5caeeca18c6da92917af08e60d4cd..0d2e1cc3381fb7b0ea55c4b7bc530b0c
  set(HTP_SKELS)
  set(HTP_PROJECTS)
 diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
-index 4bbf00d34e9f7f64524ba2072aafd5f75b1aff05..1cb9391ddef6ed814e821981a62396e3579e33eb 100644
+index 4bbf00d34e9f7f64524ba2072aafd5f75b1aff05..fec75849b95e8453e64efc1be8234104f19723b4 100644
 --- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
 +++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
-@@ -59,6 +59,7 @@ add_library(${HTP_LIB} SHARED
+@@ -59,6 +59,8 @@ add_library(${HTP_LIB} SHARED
      allreduce-ops.c
      dsv4-hc-ops.c
      lightning-indexer-ops.c
 +    exl3-test.c
++    exl3-expert-test.c
  )
  
  target_compile_definitions(${HTP_LIB} PRIVATE
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-expert-test.c b/ggml/src/ggml-hexagon/htp/exl3-expert-test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a9af7d4cbc1fbd950834f0190650faf939374e7
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/exl3-expert-test.c
+@@ -0,0 +1,476 @@
++// The complete-expert modes of htp_iface_exl3_test (exl3-test.h): exl3-expert.h's kernels on real experts, timed
++// as the model would run them. One token: each thread takes whole experts, read from DDR. Batches of 32 tokens:
++// the experts' weights are unpacked into HMX tiles in VTCM by all threads and multiplied by HMX, one expert after
++// the other. Like exl3-test.c a measurement harness outside the inference path.
++
++#include <AEEStdErr.h>
++#include <HAP_compute_res.h>
++#include <HAP_farf.h>
++#include <HAP_perf.h>
++#include <qurt.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "hexagon_protos.h"
++#include "hexagon_types.h"
++
++#include "exl3-test.h"
++#include "exl3-expert-test.h"
++
++#if __HVX_ARCH__ >= 79
++
++#include "hex-utils.h"
++#include "hmx-utils.h"
++#include "hvx-base.h"
++#include "hvx-sigmoid.h"
++
++static inline HVX_Vector     exl3_silu(HVX_Vector v) { return hvx_vec_silu_f32(v); }
++static inline HVX_Vector     exl3_f32_to_f16_shuff(HVX_Vector a, HVX_Vector b) { return hvx_vec_f32_to_f16_shuff(a, b); }
++static inline HVX_VectorPair exl3_f16_to_f32_shuff(HVX_Vector v) { return hvx_vec_f16_to_f32_shuff(v); }
++static inline void           exl3_fetch(const uint8_t * p, size_t n, const uint8_t * end) {
++    if (p < end) {
++        const size_t left = (size_t) (end - p);
++        hex_l2fetch(p, 128, 128, (uint32_t) ((n < left ? n : left) / 128));
++    }
++}
++
++#include "exl3-expert.h"
++
++#define EXL3_MAX_THREADS 8
++#define EXL3_STACK_SIZE  (64 * 1024)
++#define EXL3_TOKENS      32
++
++struct exl3_vtcm {  // batches: everything HMX touches
++    HVX_Vector * weight[3];
++    HVX_Vector * act[3];
++    HVX_Vector * out[3];
++    HVX_Vector * scales;
++};
++
++struct exl3_xshared {
++    const struct exl3_test_req * req;
++    struct exl3_kernels  kern;
++    int                  words32;
++    size_t               expert_bytes;
++    uint8_t *            data;       // copies of the expert
++    HVX_Vector *         scales;
++    HVX_Vector *         x;          // float [tokens][2048]
++    int32_t *            xrep;       // rows mode: [rows][2048]
++    uint8_t *            out;
++    size_t               out_one;    // rows mode: bytes of one copy's output
++    struct exl3_scratch * scratch[EXL3_MAX_THREADS];
++    void *               stacks[EXL3_MAX_THREADS];
++    // batches
++    unsigned int         rctx;
++    struct exl3_vtcm     vt;
++    HVX_Vector *         mid;        // [gate, up][tokens][16]
++    HVX_Vector *         ylane;      // [tokens][64]
++    HVX_Vector *         a;          // [tokens][16]
++    float                undo[3][EXL3_TOKENS];
++    qurt_barrier_t       barrier;
++    uint64_t             ticks[EXL3_STAGES];
++    volatile int         error;
++};
++
++struct exl3_xworker { struct exl3_xshared * sh; int tid; uint64_t pcycles; uint32_t two_rows; };
++
++static inline uint64_t exl3_pcycles(void) {
++    uint64_t cycles = 0;
++    asm volatile(" %0 = c15:14\n" : "=r"(cycles));
++    return cycles;
++}
++
++static void exl3_expert_at(const struct exl3_xshared * sh, int copy, struct exl3_expert * e) {
++    const HVX_Vector * s = sh->scales;
++    const uint8_t *    w = sh->data + (size_t) copy * sh->expert_bytes;
++    e->kern    = sh->kern;
++    e->words32 = sh->words32;
++    e->hidden  = 2048;
++    e->ff      = 512;
++    e->end     = w + sh->expert_bytes;
++    for (int m = 0; m < 3; ++m) {
++        e->w[m]   = w + m * (sh->expert_bytes / 3);
++        e->in[m]  = s;
++        s        += (m == 2 ? 512 : 2048) / 32;
++        e->out[m] = s;
++        s        += (m == 2 ? 2048 : 512) / 32;
++    }
++}
++
++// the kernel alone on `rows` rows of x, over an expert's three matrices: part[m][cg][row][c][l]
++static void exl3_rows_copy(const struct exl3_xshared * sh, int copy) {
++    struct exl3_expert e;
++    const int          rows = (int) sh->req->rows, lg = rows == 1 ? 0 : rows == 2 ? 1 : rows == 4 ? 2 : 3;
++    const size_t       row  = (size_t) sh->words32 * 128;
++    HVX_Vector *       part = (HVX_Vector *) (sh->out + (size_t) copy * sh->out_one);
++    exl3_expert_at(sh, copy, &e);
++    memset(part, 0, sh->out_one);
++    const uint8_t * gw = e.w[0];
++    exl3_fetch(gw, 2 * EXL3_AHEAD_ROWS * row, e.end);
++    for (int m = 0; m < 3; ++m) {
++        const int tiles_k = (m == 2 ? 512 : 2048) / 16, n_cg = m == 2 ? 4 : 1;
++        for (int cg = 0; cg < n_cg; ++cg, part += rows * 16) {
++            for (int kt = 0; kt < tiles_k; kt += EXL3_AHEAD_ROWS, gw += EXL3_AHEAD_ROWS * row) {
++                exl3_fetch(gw + 2 * EXL3_AHEAD_ROWS * row, EXL3_AHEAD_ROWS * row, e.end);
++                if (lg == 0) {
++                    HVX_Vector one[16];
++                    sh->kern.one((const HVX_Vector *) gw, sh->xrep + kt * 16, EXL3_AHEAD_ROWS, (int32_t *) one);
++                    for (int i = 0; i < 16; ++i) {
++                        part[i] = Q6_Vw_vadd_VwVw(part[i], one[i]);
++                    }
++                } else {
++                    sh->kern.multi[lg]((const HVX_Vector *) gw, sh->xrep + kt * 16, 2048, EXL3_AHEAD_ROWS, part);
++                }
++            }
++        }
++    }
++}
++
++// out tiles = act tiles * weight tiles * 1/8, for one 32-token tile row
++static void exl3_hmx_mul(HVX_Vector * out, const HVX_Vector * act, const HVX_Vector * weight, const HVX_Vector * scales, int k, int n) {
++    asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
++    const int dot = k / 32;
++    for (int c = 0; c < n / 32; ++c) {
++        asm volatile(HMX_CLRACC_F16());
++        for (int d = 0; d < dot; d += 32) {
++            const int      cnt   = dot - d < 32 ? dot - d : 32;
++            const uint32_t range = 2048u * (uint32_t) cnt - 1;
++            asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(act + d * 16), "r"(weight + (c * dot + d) * 16));
++        }
++        asm volatile(HMX_STORE_AFTER_F16("%0", "%1") : : "r"(out + c * 16), "r"(0) : "memory");
++    }
++}
++
++static void exl3_stage(struct exl3_xshared * sh, int tid, int stage, uint64_t * last) {
++    qurt_barrier_wait(&sh->barrier);
++    if (tid == 0) {
++        const uint64_t now = HAP_perf_get_qtimer_count();
++        sh->ticks[stage] += now - *last;
++        *last = now;
++    }
++}
++
++// one expert for 32 tokens, all threads together
++static void exl3_batch_copy(struct exl3_xshared * sh, int tid, int copy) {
++    struct exl3_expert    e;
++    struct exl3_scratch * s   = sh->scratch[tid];
++    const int             nth = (int) sh->req->n_threads;
++    const size_t          row = (size_t) sh->words32 * 128;
++    uint64_t              last = HAP_perf_get_qtimer_count();
++    exl3_expert_at(sh, copy, &e);
++
++    // unpack: 24 units of 16 tile rows, eight a matrix
++    for (int u = tid; u < 24; u += nth) {
++        const int       m = u / 8, i = u % 8, tiles_k = m == 2 ? 32 : 128, cg = m == 2 ? i / 2 : 0, kt0 = m == 2 ? (i % 2) * 16 : i * 16;
++        const uint8_t * gw = e.w[m] + (size_t) (cg * tiles_k + kt0) * row;
++        HVX_Vector *    d  = sh->vt.weight[m] + (size_t) cg * 16 * (tiles_k / 2) * 16;
++        exl3_fetch(gw, EXL3_AHEAD_ROWS * row, e.end);
++        for (int k = 0; k < 16; k += EXL3_AHEAD_ROWS, gw += EXL3_AHEAD_ROWS * row) {
++            if (k + EXL3_AHEAD_ROWS < 16) {
++                exl3_fetch(gw + EXL3_AHEAD_ROWS * row, EXL3_AHEAD_ROWS * row, e.end);
++            } else if (u + nth < 24) {  // this thread's next unit
++                exl3_fetch(e.w[(u + nth) / 8] + (size_t) ((u + nth) % 8 * 16) * row, EXL3_AHEAD_ROWS * row, e.end);
++            }
++            sh->kern.hmx((const HVX_Vector *) gw, kt0 + k, EXL3_AHEAD_ROWS, tiles_k / 2, d);
++        }
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_UNPACK, &last);
++
++    for (int u = tid; u < EXL3_TOKENS; u += nth) {  // gate and up, 16 token pairs each
++        const int          m = u / 16, t = (u % 16) * 2;
++        const HVX_Vector * x = sh->x + (size_t) t * 64;
++        exl3_hmx_in(s, x, x + 64, e.in[m], 2048, t, sh->vt.act[m], &sh->undo[m][t]);
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_TRANSFORM, &last);
++    if (tid == 0) {
++        exl3_hmx_mul(sh->vt.out[0], sh->vt.act[0], sh->vt.weight[0], sh->vt.scales, 2048, 512);
++        exl3_hmx_mul(sh->vt.out[1], sh->vt.act[1], sh->vt.weight[1], sh->vt.scales, 2048, 512);
++        asm volatile("syncht" ::: "memory");
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_HMX, &last);
++
++    for (int p = tid; p < 16; p += nth) {
++        const int    t = p * 2;
++        HVX_Vector * g = sh->mid + t * 16, * u = sh->mid + (EXL3_TOKENS + t) * 16;
++        exl3_hmx_out(s, sh->vt.out[0], t, e.out[0], 512, &sh->undo[0][t], g, g + 16);
++        exl3_hmx_out(s, sh->vt.out[1], t, e.out[1], 512, &sh->undo[1][t], u, u + 16);
++        for (int i = 0; i < 32; ++i) {
++            g[i] = Q6_Vsf_vmpy_VsfVsf(exl3_silu(g[i]), u[i]);
++        }
++        exl3_lanes_to_natural(g, sh->a + t * 16);
++        exl3_lanes_to_natural(g + 16, sh->a + (t + 1) * 16);
++        exl3_hmx_in(s, sh->a + t * 16, sh->a + (t + 1) * 16, e.in[2], 512, t, sh->vt.act[2], &sh->undo[2][t]);
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_TRANSFORM, &last);
++    if (tid == 0) {
++        exl3_hmx_mul(sh->vt.out[2], sh->vt.act[2], sh->vt.weight[2], sh->vt.scales, 512, 2048);
++        asm volatile("syncht" ::: "memory");
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_HMX, &last);
++
++    for (int p = tid; p < 16; p += nth) {
++        const int    t = p * 2;
++        HVX_Vector * y = sh->ylane + t * 64;
++        exl3_hmx_out(s, sh->vt.out[2], t, e.out[2], 2048, &sh->undo[2][t], y, y + 64);
++        for (int i = 0; i < 8; ++i) {
++            exl3_lanes_to_natural(y + i * 16, (HVX_Vector *) sh->out + t * 64 + i * 16);
++        }
++    }
++    exl3_stage(sh, tid, EXL3_STAGE_TRANSFORM, &last);
++}
++
++static void exl3_xworker_main(void * arg) {
++    struct exl3_xworker * w   = (struct exl3_xworker *) arg;
++    struct exl3_xshared * sh  = w->sh;
++    const int             nth = (int) sh->req->n_threads, tid = w->tid, copies = (int) sh->req->copies;
++    const int             batch = sh->req->mode == EXL3_MODE_EXPERT_BATCH;
++    int                   ok = qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK, hmx = 0;
++
++    if (!ok) {
++        sh->error = EXL3_STATUS_HVX_LOCK;
++    } else if (batch && tid == 0) {
++        hmx = HAP_compute_res_hmx_lock(sh->rctx) == 0;
++        if (!hmx) {
++            sh->error = EXL3_STATUS_HMX;
++        }
++    }
++    if (batch) {
++        qurt_barrier_wait(&sh->barrier);  // everyone or no one
++    }
++    if (ok && !(batch && sh->error)) {
++        struct exl3_scratch * s = sh->scratch[tid];
++        exl3_had_init(&s->had);
++        s->wide           = 0;
++        const uint64_t c0 = exl3_pcycles();
++        for (uint32_t rep = 0; rep < sh->req->repeats; ++rep) {
++            if (batch) {
++                for (int c = 0; c < copies; ++c) {
++                    exl3_batch_copy(sh, tid, c);
++                }
++                continue;
++            }
++            for (int c = tid; c < copies; c += nth) {
++                if (sh->req->mode == EXL3_MODE_ROWS) {
++                    exl3_rows_copy(sh, c);
++                } else {
++                    struct exl3_expert e;
++                    exl3_expert_at(sh, c, &e);
++                    exl3_expert_token(&e, s, sh->x + (size_t) (c % EXL3_TOKENS) * 64, (int) sh->req->wide, (HVX_Vector *) sh->out + (size_t) c * 64);
++                }
++            }
++        }
++        w->pcycles  = exl3_pcycles() - c0;
++        w->two_rows = (uint32_t) s->wide;
++    }
++    if (hmx) {
++        HAP_compute_res_hmx_unlock(sh->rctx);
++    }
++    if (ok) {
++        qurt_hvx_unlock();
++    }
++}
++
++static void * exl3_copy_in(const uint8_t * p, size_t n) {
++    void * d = memalign(128, (n + 127) & ~(size_t) 127);
++    if (d) {
++        memcpy(d, p, n);
++    }
++    return d;
++}
++
++static uint32_t exl3_vtcm_get(struct exl3_xshared * sh) {
++    static const uint32_t sizes[10] = { 2048 * 1024, 2048 * 1024, 2048 * 1024, 128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024, 32 * 1024, 128 * 1024, 2048 };
++    uint32_t           need = 0;
++    void *             ptr  = NULL;
++    unsigned int       got  = 0;
++    compute_res_attr_t attr;
++    for (int i = 0; i < 10; ++i) {
++        need += sizes[i];
++    }
++    // all of it as one page, as the backend asks for it
++    unsigned int            size = 8 * 1024 * 1024, avail = 0;
++    compute_res_vtcm_page_t total_layout, avail_layout;
++    HAP_compute_res_query_VTCM(0, &size, &total_layout, &avail, &avail_layout);
++    if (size < need) {
++        return EXL3_STATUS_HMX;
++    }
++    HAP_compute_res_attr_init(&attr);
++    HAP_compute_res_attr_set_serialize(&attr, 0);
++    HAP_compute_res_attr_set_vtcm_param_v2(&attr, size, size, size);
++    HAP_compute_res_attr_set_hmx_param(&attr, 1);
++    sh->rctx = HAP_compute_res_acquire(&attr, 1000000);
++    if (!sh->rctx || HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &ptr, &got) != 0 || !ptr || got < need) {
++        return EXL3_STATUS_HMX;
++    }
++    uint8_t *     p     = (uint8_t *) ptr;
++    HVX_Vector ** to[10] = { &sh->vt.weight[0], &sh->vt.weight[1], &sh->vt.weight[2], &sh->vt.act[0], &sh->vt.act[1], &sh->vt.act[2],
++                             &sh->vt.out[0], &sh->vt.out[1], &sh->vt.out[2], &sh->vt.scales };
++    for (int i = 0; i < 10; ++i) {
++        *to[i] = (HVX_Vector *) p;
++        p     += sizes[i];
++    }
++    hmx_init_column_scales(sh->vt.scales, Q6_V_vsplat_R(EXL3_HMX_OUT_SCALE));
++    return EXL3_STATUS_OK;
++}
++
++static uint32_t exl3_run(struct exl3_xshared * sh, const uint8 * buf, uint8 * rsp_buf, int rsp_len, struct exl3_test_rsp * rsp) {
++    const struct exl3_test_req * r = sh->req;
++    struct exl3_xworker          w[EXL3_MAX_THREADS];
++    qurt_thread_t                th[EXL3_MAX_THREADS];
++    const int                    nth   = (int) r->n_threads;
++    const int                    batch = r->mode == EXL3_MODE_EXPERT_BATCH, rows = r->mode == EXL3_MODE_ROWS;
++    uint64_t                     out_bytes;
++
++    sh->words32      = exl3_words32((int) r->bits, (int) r->hb);
++    sh->expert_bytes = (size_t) 3 * 128 * 32 * (size_t) sh->words32 * 4;
++    sh->out_one      = (size_t) r->rows * 3072 * 4;
++    out_bytes        = rows ? sh->out_one * r->copies : (uint64_t) (batch ? EXL3_TOKENS : r->copies) * 2048 * 4;
++    if (r->data_bytes != sh->expert_bytes || r->tiles_k != 128 || r->tiles_n != 32 || r->scale_bytes != 3 * 2560 * 4 ||
++        r->x_bytes != (rows ? r->rows * 2048 : EXL3_TOKENS * 2048 * 4) || (rows && r->rows != 1 && r->rows != 2 && r->rows != 4 && r->rows != 8)) {
++        return EXL3_STATUS_SHAPE;
++    }
++    if (EXL3_TEST_OUT_OFF + out_bytes > (uint64_t) rsp_len) {
++        return EXL3_STATUS_OUT_SMALL;
++    }
++    if (!exl3_kernels_for((int) r->bits, (int) r->hb, &sh->kern)) {
++        return EXL3_STATUS_RATE;
++    }
++    rsp->out_bytes = (uint32_t) out_bytes;
++
++    sh->data   = (uint8_t *) memalign(128, sh->expert_bytes * r->copies);
++    sh->scales = (HVX_Vector *) exl3_copy_in(buf + r->scale_off, r->scale_bytes);
++    sh->out    = (uint8_t *) memalign(128, (size_t) out_bytes);
++    if (!sh->data || !sh->scales || !sh->out) {
++        return EXL3_STATUS_NOMEM;
++    }
++    for (uint32_t c = 0; c < r->copies; ++c) {
++        memcpy(sh->data + c * sh->expert_bytes, buf + r->data_off, sh->expert_bytes);
++    }
++    if (rows) {
++        sh->xrep = (int32_t *) memalign(128, (size_t) r->x_bytes * 4);
++        if (!sh->xrep) {
++            return EXL3_STATUS_NOMEM;
++        }
++        for (uint32_t i = 0; i < r->x_bytes; ++i) {
++            sh->xrep[i] = exl3_xrep((int8_t) buf[r->x_off + i]);
++        }
++    } else {
++        sh->x = (HVX_Vector *) exl3_copy_in(buf + r->x_off, r->x_bytes);
++        if (!sh->x) {
++            return EXL3_STATUS_NOMEM;
++        }
++    }
++    for (int i = 0; i < nth; ++i) {
++        sh->stacks[i]  = memalign(128, EXL3_STACK_SIZE);
++        sh->scratch[i] = (struct exl3_scratch *) memalign(128, sizeof(struct exl3_scratch));
++        if (!sh->stacks[i] || !sh->scratch[i]) {
++            return EXL3_STATUS_NOMEM;
++        }
++    }
++    if (batch) {
++        sh->mid   = (HVX_Vector *) memalign(128, (size_t) 2 * EXL3_TOKENS * 16 * 128);
++        sh->a     = (HVX_Vector *) memalign(128, (size_t) EXL3_TOKENS * 16 * 128);
++        sh->ylane = (HVX_Vector *) memalign(128, (size_t) EXL3_TOKENS * 64 * 128);
++        if (!sh->mid || !sh->a || !sh->ylane) {
++            return EXL3_STATUS_NOMEM;
++        }
++    }
++
++    if (r->power) {
++        exl3_power(sh, 1);
++    }
++    uint32_t status = EXL3_STATUS_OK;
++    if (batch) {
++        // this thread writes VTCM with HVX too
++        if (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK) {
++            status = exl3_vtcm_get(sh);
++            qurt_hvx_unlock();
++        } else {
++            status = EXL3_STATUS_HVX_LOCK;
++        }
++    }
++    int      started = 0;
++    uint64_t t0      = HAP_perf_get_qtimer_count();
++    if (status == EXL3_STATUS_OK) {
++        const int prio = qurt_thread_get_priority(qurt_thread_get_id());
++        qurt_barrier_init(&sh->barrier, (unsigned int) nth);
++        for (int i = 0; i < nth; ++i) {
++            qurt_thread_attr_t attr;
++            w[i] = (struct exl3_xworker) { sh, i, 0, 0 };
++            qurt_thread_attr_init(&attr);
++            qurt_thread_attr_set_stack_addr(&attr, sh->stacks[i]);
++            qurt_thread_attr_set_stack_size(&attr, EXL3_STACK_SIZE);
++            qurt_thread_attr_set_priority(&attr, (unsigned short) prio);
++            qurt_thread_attr_set_name(&attr, "exl3-expert");
++            if (qurt_thread_create(&th[i], &attr, exl3_xworker_main, &w[i]) != QURT_EOK) {
++                sh->error = EXL3_STATUS_THREAD;
++                break;
++            }
++            started++;
++        }
++        for (int i = started; batch && started && i < nth; ++i) {
++            qurt_barrier_wait(&sh->barrier);  // only the first wait can miss threads: the error ends the others there
++        }
++        for (int i = 0; i < started; ++i) {
++            int st;
++            qurt_thread_join(th[i], &st);
++        }
++        qurt_barrier_destroy(&sh->barrier);
++    }
++    const uint64_t t1 = HAP_perf_get_qtimer_count();
++    if (sh->rctx) {
++        HAP_compute_res_release(sh->rctx);
++        sh->rctx = 0;
++    }
++    if (r->power) {
++        exl3_power(sh, 0);
++    }
++    if (status != EXL3_STATUS_OK || sh->error) {
++        return status != EXL3_STATUS_OK ? status : (uint32_t) sh->error;
++    }
++
++    rsp->n_threads_used = (uint32_t) started;
++    rsp->repeats_done   = r->repeats;
++    rsp->usecs_total    = HAP_perf_qtimer_count_to_us(t1 - t0);
++    for (int i = 0; i < EXL3_STAGES; ++i) {
++        rsp->stage_usecs[i] = HAP_perf_qtimer_count_to_us(sh->ticks[i]);
++    }
++    for (int i = 0; i < started; ++i) {
++        rsp->pcycles_max = w[i].pcycles > rsp->pcycles_max ? w[i].pcycles : rsp->pcycles_max;
++        rsp->two_rows   += w[i].two_rows;
++    }
++    memcpy(rsp_buf + EXL3_TEST_OUT_OFF, sh->out, (size_t) out_bytes);
++    return EXL3_STATUS_OK;
++}
++
++uint32_t exl3_expert_test(const struct exl3_test_req * req, const uint8 * req_buf, uint8 * rsp_buf, int rsp_len, struct exl3_test_rsp * rsp) {
++    struct exl3_xshared * sh = (struct exl3_xshared *) calloc(1, sizeof(*sh));
++    if (!sh) {
++        return EXL3_STATUS_NOMEM;
++    }
++    sh->req               = req;
++    const uint32_t status = exl3_run(sh, req_buf, rsp_buf, rsp_len, rsp);
++    for (int i = 0; i < EXL3_MAX_THREADS; ++i) {
++        free(sh->stacks[i]);
++        free(sh->scratch[i]);
++    }
++    free(sh->data);
++    free(sh->scales);
++    free(sh->x);
++    free(sh->xrep);
++    free(sh->out);
++    free(sh->mid);
++    free(sh->a);
++    free(sh->ylane);
++    free(sh);
++    return status;
++}
++
++#else  // the float instructions exl3-expert.h uses start at v79
++
++uint32_t exl3_expert_test(const struct exl3_test_req * req, const uint8 * req_buf, uint8 * rsp_buf, int rsp_len, struct exl3_test_rsp * rsp) {
++    (void) req; (void) req_buf; (void) rsp_buf; (void) rsp_len; (void) rsp;
++    return EXL3_STATUS_RATE;
++}
++
++#endif
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-expert-test.h b/ggml/src/ggml-hexagon/htp/exl3-expert-test.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..415100826c634b761e37ea59b8a2f5078c60a35c
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/exl3-expert-test.h
+@@ -0,0 +1,14 @@
++#ifndef EXL3_EXPERT_TEST_H
++#define EXL3_EXPERT_TEST_H
++
++#include <AEEStdDef.h>
++
++#include "exl3-test.h"
++
++// exl3-expert-test.c: the modes from EXL3_MODE_ROWS on. The caller has checked the offsets and counts.
++uint32_t exl3_expert_test(const struct exl3_test_req * req, const uint8 * req_buf, uint8 * rsp_buf, int rsp_len, struct exl3_test_rsp * rsp);
++
++// exl3-test.c: votes for the backend's burst clocks (on) or gives them back
++void exl3_power(void * ctx, int on);
++
++#endif
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-expert.h b/ggml/src/ggml-hexagon/htp/exl3-expert.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcc707c7431f698887a52371dc68e8f8bdd597fe
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/exl3-expert.h
+@@ -0,0 +1,476 @@
++// A whole EXL3 expert (gate, up, SiLU, down) on the Hexagon: the transforms around exl3-fast.h's kernel, the
++// same kernel for several rows at once, and the weights unpacked into HMX tiles for batches of tokens.
++//
++// The maths is ExLlamaV3's (turboderp-org/exllamav3, MIT; exllamav3_ext/cpu/moe_mul1_prep.cpp and moe_mul1.cpp),
++// where the stored weights are W_hat and the matrix is W = diag(suh) H W_hat H diag(svh), H = the 128-point
++// Hadamard transform / sqrt(128) along each side:
++//   x' = H (x * suh);  y' = sum_k x'[k] * W_hat[k];  y = (H y') * svh
++// with x' in int8, or, when one large value would round the small ones away, in two int8 rows (a high and a low
++// part, 15 bits together) whose sums add up.
++//
++// Lane order. The kernel's accumulators, and the HMX tiles filled here, hold output n = (cg * 32 + l) * 16 + c
++// at [cg][c][lane l]. In that order the first four butterflies of H are between whole vectors, and no output
++// needs to be moved until the expert's last step.
++#ifndef EXL3_EXPERT_H
++#define EXL3_EXPERT_H
++
++#include "exl3-fast.h"
++
++#define EXL3_WIDE_STEP      128      // the high row counts 128 steps of the low one
++#define EXL3_WIDE_LEVELS    (127 * EXL3_WIDE_STEP)
++#define EXL3_WIDE_ZERO_DIV  16       // two rows when more than 1/16 of the values would round to zero
++
++#define EXL3_MAX_K 2048
++
++static inline int32_t exl3_f2i(float f) { int32_t i; memcpy(&i, &f, 4); return i; }
++static inline float   exl3_i2f(int32_t i) { float f; memcpy(&f, &i, 4); return f; }
++
++// ---- transforms ----
++
++// one butterfly inside each vector: lanes w apart, i.e. out[i] = in[i ^ w] +- in[i]
++EXL3_INLINE HVX_Vector exl3_had_in(HVX_Vector v, const HVX_Vector swap, const HVX_Vector sign) {
++    return Q6_Vsf_vadd_VsfVsf(Q6_V_vdelta_VV(v, swap), Q6_V_vxor_VV(v, sign));
++}
++
++// the sign bit in every lane whose index has bit w set
++EXL3_INLINE HVX_Vector exl3_had_sign(int w) {
++    int32_t s[32] __attribute__((aligned(128)));
++    for (int i = 0; i < 32; ++i) {
++        s[i] = (i & w) ? (int32_t) 0x80000000u : 0;
++    }
++    return *(const HVX_Vector *) s;
++}
++
++struct exl3_had { HVX_Vector swap[5], sign[5]; };  // widths 1, 2, 4, 8, 16 lanes
++
++EXL3_INLINE void exl3_had_init(struct exl3_had * h) {
++    for (int i = 0; i < 5; ++i) {
++        h->swap[i] = Q6_V_vsplat_R((4 << i) * 0x01010101);
++        h->sign[i] = exl3_had_sign(1 << i);
++    }
++}
++
++// x * s, then H, for k values in natural order (a block is 4 vectors); returns the largest magnitude
++static __attribute__((noinline)) float exl3_had_natural(const struct exl3_had * h, const HVX_Vector * restrict x, const HVX_Vector * restrict s, HVX_Vector * restrict out, int k) {
++    const HVX_Vector abs = Q6_V_vsplat_R(0x7fffffff);
++    HVX_Vector       mx  = Q6_V_vzero();
++    for (int b = 0; b < k / 128; ++b, x += 4, s += 4, out += 4) {
++        HVX_Vector v[4];
++#pragma clang loop unroll(full)
++        for (int i = 0; i < 4; ++i) {
++            v[i] = Q6_Vsf_vmpy_VsfVsf(x[i], s[i]);
++        }
++#pragma clang loop unroll(full)
++        for (int w = 0; w < 5; ++w) {
++            const HVX_Vector swap = h->swap[w], sign = h->sign[w];
++#pragma clang loop unroll(full)
++            for (int i = 0; i < 4; ++i) {
++                v[i] = exl3_had_in(v[i], swap, sign);
++            }
++        }
++        const HVX_Vector a0 = Q6_Vsf_vadd_VsfVsf(v[0], v[1]), a1 = Q6_Vsf_vsub_VsfVsf(v[0], v[1]);
++        const HVX_Vector a2 = Q6_Vsf_vadd_VsfVsf(v[2], v[3]), a3 = Q6_Vsf_vsub_VsfVsf(v[2], v[3]);
++        out[0] = Q6_Vsf_vadd_VsfVsf(a0, a2);
++        out[1] = Q6_Vsf_vadd_VsfVsf(a1, a3);
++        out[2] = Q6_Vsf_vsub_VsfVsf(a0, a2);
++        out[3] = Q6_Vsf_vsub_VsfVsf(a1, a3);
++#pragma clang loop unroll(full)
++        for (int i = 0; i < 4; ++i) {
++            mx = Q6_Vw_vmax_VwVw(mx, Q6_V_vand_VV(out[i], abs));  // magnitudes order like integers
++        }
++    }
++    int32_t m[32] __attribute__((aligned(128)));
++    *(HVX_Vector *) m = mx;
++    int32_t top = 0;
++    for (int i = 0; i < 32; ++i) {
++        top = m[i] > top ? m[i] : top;
++    }
++    return exl3_i2f(top);
++}
++
++// H over one column group in lane order (16 vectors, four blocks of 128), in place
++static __attribute__((noinline)) void exl3_had_lanes(const struct exl3_had * h, HVX_Vector * restrict v) {
++#pragma clang loop unroll(full)
++    for (int w = 1; w < 16; w *= 2) {
++#pragma clang loop unroll(full)
++        for (int i = 0; i < 16; ++i) {
++            if (!(i & w)) {
++                const HVX_Vector a = v[i], b = v[i + w];
++                v[i]     = Q6_Vsf_vadd_VsfVsf(a, b);
++                v[i + w] = Q6_Vsf_vsub_VsfVsf(a, b);
++            }
++        }
++    }
++    const HVX_Vector p0 = h->swap[0], p1 = h->swap[1], p2 = h->swap[2];
++    const HVX_Vector s0 = h->sign[0], s1 = h->sign[1], s2 = h->sign[2];
++#pragma clang loop unroll_count(4)
++    for (int i = 0; i < 16; ++i) {
++        v[i] = exl3_had_in(exl3_had_in(exl3_had_in(v[i], p0, s0), p1, s1), p2, s2);
++    }
++}
++
++// lane order [c][l] -> natural order [l][c] for one column group (512 words): four perfect shuffles
++static __attribute__((noinline)) void exl3_lanes_to_natural(const HVX_Vector * restrict in, HVX_Vector * restrict out) {
++    HVX_Vector a[16], b[16];
++#pragma clang loop unroll(full)
++    for (int i = 0; i < 16; ++i) {
++        a[i] = in[i];
++    }
++#pragma clang loop unroll(full)
++    for (int round = 0; round < 4; ++round) {
++#pragma clang loop unroll(full)
++        for (int i = 0; i < 8; ++i) {
++            const HVX_VectorPair p = Q6_W_vshuff_VVR(a[i + 8], a[i], -4);
++            b[2 * i]     = Q6_V_lo_W(p);
++            b[2 * i + 1] = Q6_V_hi_W(p);
++        }
++#pragma clang loop unroll(full)
++        for (int i = 0; i < 16; ++i) {
++            a[i] = b[i];
++        }
++    }
++#pragma clang loop unroll(full)
++    for (int i = 0; i < 16; ++i) {
++        out[i] = a[i];
++    }
++}
++
++// ---- activations in int8 ----
++
++EXL3_INLINE HVX_Vector exl3_round(HVX_Vector v) {  // to the nearest integer, halves away from zero
++    const HVX_Vector half = Q6_V_vor_VV(Q6_V_vsplat_R(0x3f000000), Q6_V_vand_VV(v, Q6_V_vsplat_R((int32_t) 0x80000000u)));
++    return Q6_Vw_equals_Vsf(Q6_Vsf_vadd_VsfVsf(v, half));
++}
++EXL3_INLINE HVX_Vector exl3_rep4(HVX_Vector v) {  // the low byte of each word into all four
++    v = Q6_V_vand_VV(v, Q6_V_vsplat_R(0xff));
++    v = Q6_V_vor_VV(v, Q6_Vw_vasl_VwR(v, 8));
++    return Q6_V_vor_VV(v, Q6_Vw_vasl_VwR(v, 16));
++}
++EXL3_INLINE int32_t exl3_hsum(HVX_Vector v) {
++    int32_t a[32] __attribute__((aligned(128)));
++    int32_t s = 0;
++    *(HVX_Vector *) a = v;
++    for (int i = 0; i < 32; ++i) {
++        s += a[i];
++    }
++    return s;
++}
++
++struct exl3_xq { int rows; float q[2]; int32_t sum[2]; };  // x' = q[0] * row 0 (+ q[1] * row 1)
++
++// x'[k] -> xrep rows (k apart). wide: 0 = as needed, 1 = never, 2 = always
++static __attribute__((noinline)) void exl3_quant(const HVX_Vector * restrict x, int k, float amax, int wide, HVX_Vector * restrict xrep, struct exl3_xq * xq) {
++    const int n = k / 32;
++    if (!(amax > 0.0f)) {
++        amax = 127.0f;
++        wide = 1;
++    }
++    if (wide != 2) {
++        const HVX_Vector rq = Q6_V_vsplat_R(exl3_f2i(127.0f / amax)), zero = Q6_V_vzero();
++        HVX_Vector       sum = zero, nz = zero;
++        for (int i = 0; i < n; ++i) {
++            const HVX_Vector v = exl3_round(Q6_Vsf_vmpy_VsfVsf(x[i], rq));
++            sum     = Q6_Vw_vadd_VwVw(sum, v);
++            nz      = Q6_Vw_vadd_VwVw(nz, Q6_V_vand_QR(Q6_Q_vcmp_eq_VwVw(v, zero), 0x01010101));
++            xrep[i] = exl3_rep4(v);
++        }
++        const int32_t zeros = exl3_hsum(Q6_V_vand_VV(nz, Q6_V_vsplat_R(0xff)));
++        if (wide == 1 || zeros * EXL3_WIDE_ZERO_DIV <= k) {
++            xq->rows   = 1;
++            xq->q[0]   = amax / 127.0f;
++            xq->sum[0] = exl3_hsum(sum);
++            return;
++        }
++    }
++    const HVX_Vector rq = Q6_V_vsplat_R(exl3_f2i((float) EXL3_WIDE_LEVELS / amax)), half = Q6_V_vsplat_R(EXL3_WIDE_STEP / 2);
++    HVX_Vector       sh = Q6_V_vzero(), sl = Q6_V_vzero();
++    for (int i = 0; i < n; ++i) {
++        const HVX_Vector v = exl3_round(Q6_Vsf_vmpy_VsfVsf(x[i], rq));
++        const HVX_Vector a = Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(v, half), 7);
++        const HVX_Vector b = Q6_Vw_vsub_VwVw(v, Q6_Vw_vasl_VwR(a, 7));
++        sh          = Q6_Vw_vadd_VwVw(sh, a);
++        sl          = Q6_Vw_vadd_VwVw(sl, b);
++        xrep[i]     = exl3_rep4(a);
++        xrep[n + i] = exl3_rep4(b);
++    }
++    xq->rows   = 2;
++    xq->q[1]   = amax / (float) EXL3_WIDE_LEVELS;
++    xq->q[0]   = xq->q[1] * (float) EXL3_WIDE_STEP;
++    xq->sum[0] = exl3_hsum(sh);
++    xq->sum[1] = exl3_hsum(sl);
++}
++
++// ---- the kernel for `rows` rows of x at once ----
++// The shift and the multiply that decode a weight are shared; each row adds one vrmpyacc. Sixteen accumulators
++// stay in registers for a run of positions: the stored order visits columns c and c + 8 in runs of 32.
++// part[row][c][l] is added to; xrep rows are xstride words apart.
++EXL3_INLINE void exl3_gemv_multi(const HVX_Vector * restrict gw, const int32_t * restrict xrep, int xstride, int n_kt, HVX_Vector * restrict part, const int bits, const int hb, const int rows) {
++    const int        words = exl3_words32(bits, hb);
++    const int        run   = 256 / rows;  // positions with the same 16 accumulators: 16 / rows columns
++    const HVX_Vector mult  = Q6_V_vsplat_R((int32_t) EXL3_MULT);
++    const HVX_Vector rot   = Q6_V_vsplat_R(16);
++    for (int kt = 0; kt < n_kt; ++kt, gw += words, xrep += 16) {
++        HVX_Vector w = gw[words - 1];
++        HVX_Vector d = w;
++        int        have = -1;
++#pragma clang loop unroll(full)
++        for (int t0 = 0; t0 < 256; t0 += run) {
++            HVX_Vector acc[16];
++            const int  c0 = t0 >> 5, nc = 8 / rows;
++#pragma clang loop unroll(full)
++            for (int i = 0; i < 16; ++i) {
++                acc[i] = part[(i / (2 * nc)) * 16 + c0 + (i % nc) + ((i / nc) & 1) * 8];
++            }
++#pragma clang loop unroll(full)
++            for (int t = t0; t < t0 + run; ++t) {
++                const int e     = exl3_state_end(bits, hb, t);
++                const int i1    = ((e - 1) >> 5) % words;
++                const int shift = (-e) & 31;
++                const int m     = t & 7, q = t >> 3;
++                const int r     = (q & 3) * 2 + (m & 1) + ((m & 2) << 2);
++                const int a     = (q >> 2) - c0 + (m >> 2) * nc;
++                if (i1 != have) {
++                    const HVX_Vector prev = w;
++                    __asm__ volatile("" ::: "memory");
++                    w    = gw[i1];
++                    d    = Q6_Vh_vshuffe_VhVh(prev, Q6_Vuw_vrotr_VuwVuw(w, rot));
++                    have = i1;
++                }
++                HVX_Vector s;
++                if (shift == 0) {
++                    s = w;
++                } else if (shift < 16) {
++                    s = Q6_Vuw_vlsr_VuwR(w, shift);
++                } else if (shift == 16) {
++                    s = d;
++                } else {
++                    s = Q6_Vuw_vlsr_VuwR(d, shift - 16);
++                }
++                const HVX_Vector p = Q6_Vw_vmpyie_VwVuh(mult, s);
++#pragma clang loop unroll(full)
++                for (int i = 0; i < rows; ++i) {
++                    acc[i * 2 * nc + a] = Q6_Vw_vrmpyacc_VwVubRb(acc[i * 2 * nc + a], p, xrep[i * xstride + r]);
++                }
++            }
++#pragma clang loop unroll(full)
++            for (int i = 0; i < 16; ++i) {
++                part[(i / (2 * nc)) * 16 + c0 + (i % nc) + ((i / nc) & 1) * 8] = acc[i];
++            }
++        }
++    }
++}
++
++typedef void (*exl3_multi_fn)(const HVX_Vector * gw, const int32_t * xrep, int xstride, int n_kt, HVX_Vector * part);
++
++// ---- weights as HMX fp16 tiles ----
++// A tile is 32 k x 32 outputs, stored as 16 vectors of two k each, (k, k + 1) side by side per output. Positions
++// t and t + 1 hold two consecutive rows of one column, so a pair of decoded vectors is a tile vector as it is:
++// tile (cg, c) holds the outputs of lanes 0..31 in column c. Values are bytesum - 510, exact in fp16.
++// dst: [c][kt / 2][16 vectors], n_dot tiles for each c.
++EXL3_INLINE void exl3_hmx_rows(const HVX_Vector * restrict gw, int kt0, int n_kt, int n_dot, HVX_Vector * restrict dst, const int bits, const int hb) {
++    const int        words = exl3_words32(bits, hb);
++    const HVX_Vector mult  = Q6_V_vsplat_R((int32_t) EXL3_MULT);
++    const HVX_Vector rot   = Q6_V_vsplat_R(16);
++    const HVX_Vector mid   = Q6_V_vsplat_R(0x01fe01fe);
++    for (int kt = kt0; kt < kt0 + n_kt; ++kt, gw += words) {
++        HVX_Vector * restrict tile = dst + (kt >> 1) * 16 + (kt & 1) * 8;
++        HVX_Vector w = gw[words - 1];
++        HVX_Vector d = w;
++        HVX_Vector even = w;
++        int        have = -1;
++#pragma clang loop unroll(full)
++        for (int t = 0; t < 256; ++t) {
++            const int e     = exl3_state_end(bits, hb, t);
++            const int i1    = ((e - 1) >> 5) % words;
++            const int shift = (-e) & 31;
++            const int m     = t & 7, q = t >> 3;
++            const int r     = (q & 3) * 2 + (m & 1) + ((m & 2) << 2);
++            const int c     = (q >> 2) + ((m & 4) << 1);
++            if (i1 != have) {
++                const HVX_Vector prev = w;
++                if (i1 % 2 == 0) {
++                    __asm__ volatile("" ::: "memory");
++                }
++                w    = gw[i1];
++                d    = Q6_Vh_vshuffe_VhVh(prev, Q6_Vuw_vrotr_VuwVuw(w, rot));
++                have = i1;
++            }
++            HVX_Vector s;
++            if (shift == 0) {
++                s = w;
++            } else if (shift < 16) {
++                s = Q6_Vuw_vlsr_VuwR(w, shift);
++            } else if (shift == 16) {
++                s = d;
++            } else {
++                s = Q6_Vuw_vlsr_VuwR(d, shift - 16);
++            }
++            const HVX_Vector sum = Q6_Vuw_vrmpy_VubRub(Q6_Vw_vmpyie_VwVuh(mult, s), 0x01010101);
++            if (!(t & 1)) {
++                even = sum;
++            } else {
++                tile[c * n_dot * 16 + (r >> 1)] = Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(Q6_Vh_vshuffe_VhVh(sum, even), mid));
++            }
++        }
++    }
++}
++typedef void (*exl3_hmx_fn)(const HVX_Vector * gw, int kt0, int n_kt, int n_dot, HVX_Vector * dst);
++
++#define EXL3_EXPERT_RATE(NAME, BITS, HB)                                                                                             \
++    static __attribute__((noinline)) void exl3_multi2_##NAME(const HVX_Vector * gw, const int32_t * x, int xs, int n, HVX_Vector * p) { \
++        exl3_gemv_multi(gw, x, xs, n, p, BITS, HB, 2);                                                                               \
++    }                                                                                                                                \
++    static __attribute__((noinline)) void exl3_multi4_##NAME(const HVX_Vector * gw, const int32_t * x, int xs, int n, HVX_Vector * p) { \
++        exl3_gemv_multi(gw, x, xs, n, p, BITS, HB, 4);                                                                               \
++    }                                                                                                                                \
++    static __attribute__((noinline)) void exl3_multi8_##NAME(const HVX_Vector * gw, const int32_t * x, int xs, int n, HVX_Vector * p) { \
++        exl3_gemv_multi(gw, x, xs, n, p, BITS, HB, 8);                                                                               \
++    }                                                                                                                                \
++    static __attribute__((noinline)) void exl3_hmx_##NAME(const HVX_Vector * gw, int kt0, int n_kt, int n_dot, HVX_Vector * dst) {   \
++        exl3_hmx_rows(gw, kt0, n_kt, n_dot, dst, BITS, HB);                                                                          \
++    }
++EXL3_EXPERT_RATE(3, 3, 0)
++EXL3_EXPERT_RATE(3h, 3, 1)
++EXL3_EXPERT_RATE(4, 4, 0)
++
++struct exl3_kernels { exl3_gemv_fn one; exl3_multi_fn multi[4]; exl3_hmx_fn hmx; };  // multi[log2 rows]
++
++// the rates of the 3.17, 3.65 and 4.17 bpw models' experts; returns 0 for the others
++static inline int exl3_kernels_for(int bits, int hb, struct exl3_kernels * k) {
++    memset(k, 0, sizeof(*k));
++    k->one = exl3_gemv_for(bits, hb);
++#define EXL3_PICK(NAME) do { k->multi[1] = exl3_multi2_##NAME; k->multi[2] = exl3_multi4_##NAME; k->multi[3] = exl3_multi8_##NAME; k->hmx = exl3_hmx_##NAME; } while (0)
++    switch (bits * 2 + hb) {
++        case 6: EXL3_PICK(3); return 1;
++        case 7: EXL3_PICK(3h); return 1;
++        case 8: EXL3_PICK(4); return 1;
++        default: return 0;
++    }
++#undef EXL3_PICK
++}
++
++// ---- one expert, one token ----
++
++// Reads of the weights run this far ahead; the three matrices lie one after the other in memory.
++#define EXL3_AHEAD_ROWS 8
++
++struct exl3_expert {
++    struct exl3_kernels  kern;
++    int                  words32;
++    int                  hidden, ff;        // 2048, 512
++    const uint8_t *      w[3];              // gate, up, down in exl3_repack32's layout, 128-byte aligned
++    const uint8_t *      end;
++    const HVX_Vector *   in[3];             // suh / sqrt(128), natural order
++    const HVX_Vector *   out[3];            // svh * k_inv / sqrt(128), lane order
++};
++
++struct exl3_scratch {  // a thread's working memory
++    HVX_Vector      xh[EXL3_MAX_K / 32];
++    HVX_Vector      xrep[2 * EXL3_MAX_K / 32];
++    HVX_Vector      acc[4 * 2 * 16];
++    HVX_Vector      g[16], u[16];
++    HVX_Vector      y[4 * 16];
++    struct exl3_had had;
++    int             wide;                   // matrices that took two rows, for the statistics
++};
++
++// y' in lane order, float, for one matrix: transform, quantize, kernel, transform, scale
++static inline void exl3_matrix(const struct exl3_expert * e, struct exl3_scratch * s, int m, const HVX_Vector * x, int k, int n, int wide, HVX_Vector * y) {
++    const int    n_cg = n / 512, tiles_k = k / 16;
++    const size_t row  = (size_t) e->words32 * 128;
++    struct exl3_xq xq;
++    exl3_fetch(e->w[m], 2 * EXL3_AHEAD_ROWS * row, e->end);
++    const float amax = exl3_had_natural(&s->had, x, e->in[m], s->xh, k);
++    exl3_quant(s->xh, k, amax, wide, s->xrep, &xq);
++    s->wide += xq.rows == 2;
++
++    const uint8_t * gw = e->w[m];
++    for (int cg = 0; cg < n_cg; ++cg) {
++        HVX_Vector acc[32], part[16];
++        for (int i = 0; i < 16 * xq.rows; ++i) {
++            acc[i] = Q6_V_vzero();
++        }
++        for (int kt = 0; kt < tiles_k; kt += EXL3_AHEAD_ROWS, gw += EXL3_AHEAD_ROWS * row) {
++            exl3_fetch(gw + 2 * EXL3_AHEAD_ROWS * row, EXL3_AHEAD_ROWS * row, e->end);
++            const int32_t * xr = (const int32_t *) s->xrep + kt * 16;
++            if (xq.rows == 1) {
++                e->kern.one((const HVX_Vector *) gw, xr, EXL3_AHEAD_ROWS, (int32_t *) part);
++                for (int i = 0; i < 16; ++i) {
++                    acc[i] = Q6_Vw_vadd_VwVw(acc[i], part[i]);
++                }
++            } else {
++                e->kern.multi[1]((const HVX_Vector *) gw, xr, k, EXL3_AHEAD_ROWS, acc);
++            }
++        }
++        // sum x' * (bytesum - 510), the two rows joined before the conversion to float: 15 + 1 bits of x'
++        // times a centred sum stay well inside 32 bits, whatever the uncentred sums did on the way
++        const HVX_Vector off0 = Q6_V_vsplat_R(510 * xq.sum[0]), off1 = Q6_V_vsplat_R(xq.rows == 2 ? 510 * xq.sum[1] : 0);
++        HVX_Vector *     o    = y + cg * 16;
++        const HVX_Vector q    = Q6_V_vsplat_R(exl3_f2i(xq.q[xq.rows - 1]));
++        for (int i = 0; i < 16; ++i) {
++            HVX_Vector v = Q6_Vw_vsub_VwVw(acc[i], off0);
++            if (xq.rows == 2) {
++                v = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(v, 7), Q6_Vw_vsub_VwVw(acc[16 + i], off1));
++            }
++            o[i] = Q6_Vsf_equals_Vw(v);
++        }
++        exl3_had_lanes(&s->had, o);
++        for (int i = 0; i < 16; ++i) {
++            o[i] = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(o[i], q), e->out[m][cg * 16 + i]);
++        }
++    }
++}
++
++// y[hidden] = the expert's output for x[hidden], both in natural order
++static inline void exl3_expert_token(const struct exl3_expert * e, struct exl3_scratch * s, const HVX_Vector * x, int wide, HVX_Vector * y) {
++    HVX_Vector a[16];
++    exl3_matrix(e, s, 0, x, e->hidden, e->ff, wide, s->g);
++    exl3_matrix(e, s, 1, x, e->hidden, e->ff, wide, s->u);
++    for (int i = 0; i < 16; ++i) {
++        a[i] = Q6_Vsf_vmpy_VsfVsf(exl3_silu(s->g[i]), s->u[i]);
++    }
++    exl3_lanes_to_natural(a, s->g);
++    exl3_matrix(e, s, 2, s->g, e->ff, e->hidden, wide, s->y);
++    for (int cg = 0; cg < e->hidden / 512; ++cg) {
++        exl3_lanes_to_natural(s->y + cg * 16, y + cg * 16);
++    }
++}
++
++// ---- batches of tokens on HMX ----
++
++#define EXL3_HMX_OUT_SCALE 0x3000  // fp16 0.125, the factor HMX applies to its sums; undone by exl3_hmx_out
++
++// tokens t, t + 1 (x2 may be NULL: a zero row) of a 32-token tile row: x' scaled to [-1, 1] into activation
++// tiles [k / 32][16 vectors]. scale[2] gets the factors that undo it.
++static inline void exl3_hmx_in(struct exl3_scratch * s, const HVX_Vector * x1, const HVX_Vector * x2, const HVX_Vector * suh, int k, int t, HVX_Vector * act, float * scale) {
++    HVX_Vector h2[EXL3_MAX_K / 32];
++    const float m1 = exl3_had_natural(&s->had, x1, suh, s->xh, k);
++    const float m2 = x2 ? exl3_had_natural(&s->had, x2, suh, h2, k) : 0.0f;
++    const HVX_Vector r1 = Q6_V_vsplat_R(exl3_f2i(m1 > 0.0f ? 1.0f / m1 : 1.0f)), r2 = Q6_V_vsplat_R(exl3_f2i(m2 > 0.0f ? 1.0f / m2 : 0.0f));
++    for (int i = 0; i < k / 32; ++i) {
++        const HVX_Vector a = Q6_Vsf_vmpy_VsfVsf(s->xh[i], r1), b = x2 ? Q6_Vsf_vmpy_VsfVsf(h2[i], r2) : Q6_V_vzero();
++        act[i * 16 + (t % 32) / 2] = exl3_f32_to_f16_shuff(a, b);
++    }
++    scale[0] = m1 * 8.0f;
++    scale[1] = m2 * 8.0f;
++}
++
++// tokens t, t + 1 of the output tiles [cg * 16 + c][16 vectors] -> y1, y2 in lane order, transformed and scaled
++static inline void exl3_hmx_out(struct exl3_scratch * s, const HVX_Vector * out, int t, const HVX_Vector * svh, int n, const float * scale, HVX_Vector * y1, HVX_Vector * y2) {
++    const HVX_Vector q1 = Q6_V_vsplat_R(exl3_f2i(scale[0])), q2 = Q6_V_vsplat_R(exl3_f2i(scale[1]));
++    for (int cg = 0; cg < n / 512; ++cg) {
++        for (int c = 0; c < 16; ++c) {
++            const HVX_VectorPair p = exl3_f16_to_f32_shuff(out[(cg * 16 + c) * 16 + (t % 32) / 2]);
++            y1[cg * 16 + c] = Q6_V_lo_W(p);
++            y2[cg * 16 + c] = Q6_V_hi_W(p);
++        }
++        exl3_had_lanes(&s->had, y1 + cg * 16);
++        exl3_had_lanes(&s->had, y2 + cg * 16);
++        for (int c = 0; c < 16; ++c) {
++            y1[cg * 16 + c] = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y1[cg * 16 + c], q1), svh[cg * 16 + c]);
++            y2[cg * 16 + c] = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y2[cg * 16 + c], q2), svh[cg * 16 + c]);
++        }
++    }
++}
++
++#endif // EXL3_EXPERT_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-fast.h b/ggml/src/ggml-hexagon/htp/exl3-fast.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..b575320f3e78e75403c53e53227dad9f255c3173
@@ -357,10 +1342,10 @@ index 0000000000000000000000000000000000000000..2e3b0334a09a734b4fb3f71a700ed445
 +#endif // EXL3_REF_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-test.c b/ggml/src/ggml-hexagon/htp/exl3-test.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e24175a48a
+index 0000000000000000000000000000000000000000..f9ce008a8f677ac4d8f825ddc2e11cd159f5228a
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-test.c
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,497 @@
 +// EXL3 decode test on the Hexagon NPU: the DSP side of htp_iface_exl3_test (htp_iface.idl).
 +//
 +// A measurement harness, outside the inference path: it takes EXL3 (ExLlamaV3, turboderp-org/exllamav3,
@@ -387,6 +1372,7 @@ index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e2
 +#include "exl3-ref.h"
 +#include "exl3-fast.h"
 +#include "exl3-test.h"
++#include "exl3-expert-test.h"
 +#include "hex-utils.h"
 +#include "htp_iface.h"
 +
@@ -611,7 +1597,7 @@ index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e2
 +}
 +
 +// The backend's burst profile (main.c) while the test runs, and DCVS back on afterwards.
-+static void exl3_power(void * ctx, int on) {
++void exl3_power(void * ctx, int on) {
 +    HAP_power_request_t request;
 +
 +    if (on) {
@@ -660,13 +1646,19 @@ index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e2
 +    const int                    fast = r->mode == EXL3_MODE_GEMV_FAST || r->mode == EXL3_MODE_GEMV_STREAM;
 +    const int                    gemv = fast || r->mode == EXL3_MODE_GEMV_HVX;
 +
-+    if (r->magic != EXL3_TEST_MAGIC || r->version != EXL3_TEST_VERSION || r->mode > EXL3_MODE_GEMV_STREAM ||
-+        r->copies < 1 || r->copies > EXL3_TEST_MAX_COPIES || (r->copies > 1 && r->mode != EXL3_MODE_GEMV_STREAM) ||
++    if (r->magic != EXL3_TEST_MAGIC || r->version != EXL3_TEST_VERSION || r->mode > EXL3_MODE_EXPERT_BATCH ||
++        r->copies < 1 || r->copies > EXL3_TEST_MAX_COPIES || (r->copies > 1 && r->mode < EXL3_MODE_GEMV_STREAM) ||
 +        r->bits < 1 || r->bits > 8 || r->hb > 1 || (r->hb && r->bits > 3) || r->tiles_k < 1 || r->tiles_n < 1 ||
 +        r->n_threads < 1 || r->n_threads > EXL3_MAX_THREADS || r->repeats < 1 ||
 +        (uint64_t) r->data_off + r->data_bytes > (uint64_t) req_len ||
 +        (gemv && (uint64_t) r->x_off + r->x_bytes > (uint64_t) req_len)) {
 +        return EXL3_STATUS_BAD_REQ;
++    }
++    if (r->mode >= EXL3_MODE_ROWS) {
++        if ((uint64_t) r->x_off + r->x_bytes > (uint64_t) req_len || (uint64_t) r->scale_off + r->scale_bytes > (uint64_t) req_len) {
++            return EXL3_STATUS_BAD_REQ;
++        }
++        return exl3_expert_test(r, req_buf, rsp_buf, rsp_len, rsp);
 +    }
 +
 +    tb          = exl3_tile_bytes((int) r->bits, (int) r->hb);
@@ -853,10 +1845,10 @@ index 0000000000000000000000000000000000000000..6e97a7495ed3ac853b2804a6ac8be0e2
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-test.h b/ggml/src/ggml-hexagon/htp/exl3-test.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e84341833
+index 0000000000000000000000000000000000000000..c697038a5fb348eea08b264afbf9bf4fee984f18
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-test.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,82 @@
 +// Request and response of htp_iface_exl3_test (htp_iface.idl), the EXL3 decode test on the NPU. Both
 +// are plain little-endian structs followed by a payload, so the host tool and the DSP share this file.
 +// This is a measurement harness, not part of the inference path: it decodes EXL3 (ExLlamaV3) trellis
@@ -867,7 +1859,7 @@ index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e
 +#include <stdint.h>
 +
 +#define EXL3_TEST_MAGIC   0x3358454Cu  // "LEX3"
-+#define EXL3_TEST_VERSION 2u
++#define EXL3_TEST_VERSION 3u
 +#define EXL3_TEST_OUT_OFF 128u         // the response payload starts here
 +
 +enum exl3_test_mode {
@@ -877,7 +1869,13 @@ index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e
 +    EXL3_MODE_GEMV_FAST     = 3,  // mode 1 with the unrolled kernel (exl3-fast.h), 2-5 bits; same output
 +    EXL3_MODE_GEMV_STREAM   = 4,  // mode 3 over `copies` copies of the matrix a run, read from DDR (more than
 +                                  // the L2 cache holds), as a layer's experts are; every copy is checked
++    // whole experts (exl3-expert-test.c): data = gate, up, down one after the other, 2048 -> 512 -> 2048
++    EXL3_MODE_ROWS          = 5,  // the kernel alone, `rows` rows of int8 x at once; int32 part[copy][matrix][cg][row][c][l]
++    EXL3_MODE_EXPERT        = 6,  // one token an expert, transforms and SiLU included, an expert a thread; copy c gets
++                                  // token c % 32; float y[copy][2048]
++    EXL3_MODE_EXPERT_BATCH  = 7,  // 32 tokens an expert, weights unpacked to HMX tiles; float y[32][2048]
 +};
++enum { EXL3_STAGE_UNPACK = 0, EXL3_STAGE_TRANSFORM = 1, EXL3_STAGE_HMX = 2, EXL3_STAGES = 3 };  // EXPERT_BATCH's time
 +#define EXL3_TEST_MAX_COPIES 64u
 +
 +enum exl3_test_status {
@@ -890,6 +1888,7 @@ index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e
 +    EXL3_STATUS_HVX_LOCK  = 6,
 +    EXL3_STATUS_RATE      = 7,  // no unrolled kernel for this rate
 +    EXL3_STATUS_COPY      = 8,  // a copy's result differs from the first one's
++    EXL3_STATUS_HMX       = 9,  // no HMX or VTCM to be had (another session holds them)
 +};
 +
 +struct exl3_test_req {
@@ -908,6 +1907,11 @@ index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e
 +    uint32_t x_off;       // int8 x[16 * tiles_k], GEMV mode only
 +    uint32_t x_bytes;
 +    uint32_t copies;      // EXL3_MODE_GEMV_STREAM: matrices a run, 1..EXL3_TEST_MAX_COPIES; else 1
++                          // whole-expert modes: experts a run
++    uint32_t rows;        // EXL3_MODE_ROWS: 1, 2, 4 or 8
++    uint32_t wide;        // EXL3_MODE_EXPERT: x in two int8 rows 0 = where needed, 1 = never, 2 = always
++    uint32_t scale_off;   // whole-expert modes: float suh, svh of gate, up, down, as exl3-expert.h takes them
++    uint32_t scale_bytes;
 +};
 +
 +struct exl3_test_rsp {
@@ -921,6 +1925,9 @@ index 0000000000000000000000000000000000000000..123ec0ecab3f40cc96a8f8880972dc2e
 +    uint32_t out_bytes;       // payload at EXL3_TEST_OUT_OFF
 +    uint64_t usecs_total;     // all repeats together, from the DSP's timer (includes starting the threads)
 +    uint64_t pcycles_max;     // the busiest thread's processor cycles over the same work: pcycles_max / usecs_total = MHz
++    uint64_t stage_usecs[EXL3_STAGES];  // EXL3_MODE_EXPERT_BATCH
++    uint32_t two_rows;        // EXL3_MODE_EXPERT: matrices that took two int8 rows, all repeats
++    uint32_t reserved;
 +};
 +
 +#endif // EXL3_TEST_H
@@ -939,13 +1946,18 @@ index 6e3390ba198225e5ef04cc819ba2a217e2e3461f..cbeb4f9bf5f0796e0b787df675b4f812
  #endif /* HTP_IDL */
 diff --git a/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp b/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a2852d75490
+index 0000000000000000000000000000000000000000..4f753644587f606a12712385524ff4f3b3b45177
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/tools/exl3-npu-test.cpp
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,560 @@
 +// exl3-npu-test: runs the EXL3 decode test kernels on the Hexagon NPU (htp_iface_exl3_test, see
 +// htp/exl3-test.c) against vectors made on a PC by ExLlamaV3 (llama-snapdragon tests/exl3/), checks
 +// every value and times the work. A measurement tool, not part of inference.
++//
++//   exl3-npu-test <experts.bin> [-c 3|3.5|4] [-m 5,6,7] [-w 0,1,2] [-k 1,2,4,8] [-t ...] [-n ...] [-r ...] [-o ...]
++//
++// for a file of whole experts (tests/exl3/mkexpert.cpp): modes 5 (the kernel on -k rows at once), 6 (one token,
++// -w: int8 rows 0 = automatic, 1 = one, 2 = two) and 7 (32 tokens on HMX) of htp/exl3-expert-test.c.
 +//
 +//   exl3-npu-test <vectors.bin> [-c <case>] [-m 0,1,2,3,4] [-t 1,4] [-n <copies>] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]
 +//
@@ -953,6 +1965,7 @@ index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a28
 +// llama-server does (LD_LIBRARY_PATH and ADSP_LIBRARY_PATH set to the build's lib/).
 +
 +#include <chrono>
++#include <cmath>
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstdlib>
@@ -1185,6 +2198,195 @@ index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a28
 +    return std::chrono::duration<double, std::milli>(t1 - t0).count();
 +}
 +
++// ---- whole experts ----
++
++struct expert_case {
++    uint32_t             h[8];  // bits, hb, 2048, 512, tokens, weight bytes, scale bytes, 0
++    std::vector<uint8_t> w;
++    std::vector<float>   scales, x, y, y1, y2;  // y: ExLlamaV3's, y1 / y2: exl3-expert.h on a CPU with one / two int8 rows
++    std::string name() const { return std::to_string(h[0]) + (h[1] ? ".5" : ""); }
++};
++
++static bool is_expert_file(const char * path) {
++    char m[8] = {};
++    FILE * f = fopen(path, "rb");
++    const bool ok = f && fread(m, 1, 8, f) == 8 && memcmp(m, "EXL3EXP1", 8) == 0;
++    if (f) {
++        fclose(f);
++    }
++    return ok;
++}
++
++static bool load_experts(const char * path, std::vector<expert_case> & v) {
++    FILE * f = fopen(path, "rb");
++    uint32_t top[4];
++    if (!f || fread(top, 4, 4, f) != 4) {
++        return false;
++    }
++    bool ok = true;
++    for (uint32_t i = 0; ok && i < top[2]; ++i) {
++        expert_case c;
++        ok = fread(c.h, 4, 8, f) == 8 && c.h[2] == 2048 && c.h[3] == 512 && c.h[4] == 32 && c.h[5] < (64u << 20) && c.h[6] == 3 * 2560 * 4;
++        if (!ok) {
++            break;
++        }
++        c.w.resize(c.h[5]);
++        ok = fread(c.w.data(), 1, c.w.size(), f) == c.w.size();
++        c.scales.resize(c.h[6] / 4);
++        ok = ok && fread(c.scales.data(), 4, c.scales.size(), f) == c.scales.size();
++        for (std::vector<float> * p : { &c.x, &c.y, &c.y1, &c.y2 }) {
++            p->resize(32 * 2048);
++            ok = ok && fread(p->data(), 4, p->size(), f) == p->size();
++        }
++        v.push_back(std::move(c));
++    }
++    fclose(f);
++    return ok;
++}
++
++static double rel_error(const float * a, const float * b, size_t n) {
++    double e = 0, s = 0;
++    for (size_t i = 0; i < n; ++i) {
++        e += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
++        s += (double) b[i] * b[i];
++    }
++    return sqrt(e / s);
++}
++
++static int run_experts(const char * path, const std::string & only, const std::vector<int> & modes, const std::vector<int> & threads,
++                       const std::vector<int> & wides, const std::vector<int> & rows_list, int copies, int repeats, int power, const char * out_path) {
++    std::vector<expert_case> cases;
++    if (!load_experts(path, cases)) {
++        fprintf(stderr, "%s: cannot read the experts\n", path);
++        return 1;
++    }
++    int arch = 0, failures = 0;
++    remote_handle64 h = open_dsp(arch);
++    if (!h) {
++        return 1;
++    }
++    FILE * out = out_path ? fopen(out_path, "ab") : nullptr;
++    if (out && ftell(out) == 0) {
++        fprintf(out, "bits\tmode\toption\tthreads\texperts\trepeats\tusec_per_expert\tms_per_token\tgweights_per_s\tmhz\terror\tunpack_us\ttransform_us\thmx_us\n");
++    }
++    for (const expert_case & c : cases) {
++        if (!only.empty() && only != c.name()) {
++            continue;
++        }
++        printf("\n== %s bits: one expert = %zu KiB\n", c.name().c_str(), c.w.size() / 1024);
++        for (int mode : modes) {
++            if (mode < EXL3_MODE_ROWS || mode > EXL3_MODE_EXPERT_BATCH) {
++                continue;
++            }
++            const std::vector<int> opts = mode == EXL3_MODE_ROWS ? rows_list : mode == EXL3_MODE_EXPERT ? wides : std::vector<int>{ 32 };
++            for (int opt : opts) for (int th : threads) {
++                std::vector<int8_t> xi;
++                if (mode == EXL3_MODE_ROWS) {
++                    uint32_t seed = 12345;
++                    xi.resize((size_t) opt * 2048);
++                    for (int8_t & q : xi) {
++                        seed = seed * 1103515245u + 12345u;
++                        q = (int8_t) ((int) ((seed >> 16) % 255) - 127);
++                    }
++                }
++                exl3_test_req req = {};
++                req.magic = EXL3_TEST_MAGIC; req.version = EXL3_TEST_VERSION; req.mode = (uint32_t) mode;
++                req.bits = c.h[0]; req.hb = c.h[1]; req.tiles_k = 128; req.tiles_n = 32;
++                req.n_threads = (uint32_t) th; req.repeats = (uint32_t) (repeats ? repeats : 10); req.power = (uint32_t) power; req.copies = (uint32_t) copies;
++                req.rows = mode == EXL3_MODE_ROWS ? (uint32_t) opt : 1; req.wide = mode == EXL3_MODE_EXPERT ? (uint32_t) opt : 0;
++                req.data_off = 256; req.data_bytes = (uint32_t) c.w.size();
++                req.scale_off = (req.data_off + req.data_bytes + 127) & ~127u; req.scale_bytes = c.h[6];
++                req.x_off = (req.scale_off + req.scale_bytes + 127) & ~127u; req.x_bytes = (uint32_t) (xi.empty() ? c.x.size() * 4 : xi.size());
++                static_assert(sizeof(req) <= 256, "request header");
++                std::vector<uint8_t> in(req.x_off + req.x_bytes + 128, 0);
++                memcpy(in.data(), &req, sizeof(req));
++                memcpy(in.data() + req.data_off, c.w.data(), c.w.size());
++                memcpy(in.data() + req.scale_off, c.scales.data(), req.scale_bytes);
++                memcpy(in.data() + req.x_off, xi.empty() ? (const void *) c.x.data() : (const void *) xi.data(), req.x_bytes);
++                const size_t one = mode == EXL3_MODE_ROWS ? (size_t) opt * 3072 * 4 : 2048 * 4, n_out = mode == EXL3_MODE_EXPERT_BATCH ? 32 : (size_t) copies;
++                std::vector<uint8_t> res(EXL3_TEST_OUT_OFF + one * n_out + 128, 0);
++                const int err = htp_iface_exl3_test(h, in.data(), (int) in.size(), res.data(), (int) res.size());
++                exl3_test_rsp rsp;
++                memcpy(&rsp, res.data(), sizeof(rsp));
++                const char * what = mode == EXL3_MODE_ROWS ? "kernel, rows" : mode == EXL3_MODE_EXPERT ? "expert, int8" : "batch, tokens";
++                if (err != AEE_SUCCESS || rsp.magic != EXL3_TEST_MAGIC || rsp.status != EXL3_STATUS_OK) {
++                    printf("  %-13s %2d  %d thr: failed, call 0x%x, DSP status %u\n", what, opt, th, err, rsp.status);
++                    failures++;
++                    continue;
++                }
++                // check
++                const uint8_t * o = res.data() + EXL3_TEST_OUT_OFF;
++                double e = 0, e_ref = 0;
++                bool ok;
++                if (mode == EXL3_MODE_ROWS) {
++                    size_t wrong = 0;
++                    exl3_pos tab[256];
++                    exl3_pos_table((int) c.h[0], (int) c.h[1], tab);
++                    const int32_t * p = (const int32_t *) (const void *) o;
++                    size_t at = 0;
++                    for (int m = 0; m < 3; ++m) {
++                        const int k = m == 2 ? 512 : 2048, n = m == 2 ? 2048 : 512;
++                        std::vector<int32_t> acc((size_t) n);
++                        for (int r = 0; r < opt; ++r) {
++                            exl3_gemv32_emul(c.w.data() + m * (c.w.size() / 3), (int) c.h[0], (int) c.h[1], k / 16, n / 16, tab, xi.data() + r * 2048, acc.data());
++                            for (int j = 0; j < n; ++j) {
++                                wrong += acc[(size_t) j] != p[at + (size_t) (((j / 512) * opt * 16 + r * 16 + (j & 15)) * 32 + (j % 512) / 16)];
++                            }
++                        }
++                        at += (size_t) opt * n;
++                    }
++                    for (int q = 1; q < copies; ++q) {
++                        wrong += memcmp(o, o + (size_t) q * one, one) != 0;
++                    }
++                    e  = (double) wrong;
++                    ok = wrong == 0;
++                } else {
++                    // against ExLlamaV3's float result, and against the same code on a CPU
++                    double worst = 0;
++                    const std::vector<float> & same = opt == 2 ? c.y2 : c.y1;
++                    std::vector<float> all(n_out * 2048), ref(n_out * 2048);
++                    memcpy(all.data(), o, all.size() * 4);
++                    for (size_t q = 0; q < n_out; ++q) {
++                        memcpy(&ref[q * 2048], &c.y[(q % 32) * 2048], 8192);
++                        const double d = rel_error(&all[q * 2048], &same[(q % 32) * 2048], 2048);
++                        worst = d > worst ? d : worst;
++                    }
++                    e     = rel_error(all.data(), ref.data(), all.size());
++                    e_ref = worst;
++                    ok    = mode == EXL3_MODE_EXPERT_BATCH ? e < 5e-3 : (opt == 0 ? e < 0.03 : worst < 2e-3);
++                }
++                failures += !ok;
++                const double us  = (double) rsp.usecs_total / rsp.repeats_done / copies;  // an expert, all threads working
++                const int    tok = mode == EXL3_MODE_ROWS ? opt : mode == EXL3_MODE_EXPERT_BATCH ? 32 : 1;
++                const double ms  = us * 40 * 8 / 1000 / tok;                              // 40 layers of 8 experts
++                const double gws = 3.0 * 2048 * 512 * tok / us / 1e3, mhz = rsp.usecs_total ? (double) rsp.pcycles_max / (double) rsp.usecs_total : 0;
++                printf("  %-13s %2d  %d thr: %7.1f us/expert = %6.2f ms a token (%6.1f G weights/s, %4.0f MHz)  ", what, opt, th, us, ms, gws, mhz);
++                double st[EXL3_STAGES];
++                for (int i = 0; i < EXL3_STAGES; ++i) {
++                    st[i] = (double) rsp.stage_usecs[i] / rsp.repeats_done / copies;
++                }
++                if (mode == EXL3_MODE_ROWS) {
++                    printf("%s\n", ok ? "exact" : "WRONG");
++                } else if (mode == EXL3_MODE_EXPERT) {
++                    printf("error %.5f, from the CPU %.1e, two rows for %u of %u  %s\n", e, e_ref, rsp.two_rows, 3u * (uint32_t) copies * rsp.repeats_done, ok ? "ok" : "WRONG");
++                } else {
++                    printf("error %.5f; unpack %.1f, transforms %.1f, HMX %.1f us  %s\n", e, st[0], st[1], st[2], ok ? "ok" : "WRONG");
++                }
++                if (out) {
++                    fprintf(out, "%s\t%d\t%d\t%d\t%d\t%u\t%.2f\t%.3f\t%.2f\t%.0f\t%.6f\t%.1f\t%.1f\t%.1f\n", c.name().c_str(), mode, opt, th, copies,
++                            rsp.repeats_done, us, ms, gws, mhz, e, st[0], st[1], st[2]);
++                }
++            }
++        }
++    }
++    if (out) {
++        fclose(out);
++    }
++    htp_iface_close(h);
++    printf("\n%d failures\n", failures);
++    return failures ? 1 : 0;
++}
++
 +int main(int argc, char ** argv) {
 +    if (argc < 2) {
 +        fprintf(stderr, "usage: %s <vectors.bin> [-c <case>] [-m 0,1,2,3,4] [-t 1,4] [-n <copies>] [-r <repeats>] [-p 0|1] [-o <out.tsv>] [--cpu]\n", argv[0]);
@@ -1199,6 +2401,7 @@ index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a28
 +    int power = 1;
 +    const char * out_path = nullptr;
 +    bool cpu = false;
++    std::vector<int> wides = { 0, 1, 2 }, rows_list = { 1, 2, 4, 8 };
 +    for (int i = 2; i < argc; ++i) {
 +        const std::string a = argv[i];
 +        if (a == "-c" && i + 1 < argc) only_case = argv[++i];
@@ -1208,11 +2411,21 @@ index 0000000000000000000000000000000000000000..ab7bfb2900e35d35da4ee410672a8a28
 +        else if (a == "-r" && i + 1 < argc) repeats = atoi(argv[++i]);
 +        else if (a == "-p" && i + 1 < argc) power = atoi(argv[++i]);
 +        else if (a == "-o" && i + 1 < argc) out_path = argv[++i];
++        else if (a == "-w" && i + 1 < argc) wides = parse_list(argv[++i]);
++        else if (a == "-k" && i + 1 < argc) rows_list = parse_list(argv[++i]);
 +        else if (a == "--cpu") cpu = true;
 +        else {
 +            fprintf(stderr, "unknown argument %s\n", argv[i]);
 +            return 2;
 +        }
++    }
++
++    if (copies < 1 || copies > (int) EXL3_TEST_MAX_COPIES) {
++        fprintf(stderr, "-n: 1 to %u\n", EXL3_TEST_MAX_COPIES);
++        return 2;
++    }
++    if (is_expert_file(vec_path)) {
++        return run_experts(vec_path, only_case, modes, threads, wides, rows_list, copies, repeats, power, out_path);
 +    }
 +
 +    std::vector<vec_case> cases;
