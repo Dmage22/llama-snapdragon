@@ -130,6 +130,34 @@ where the backend's own expert matmul takes 12.6 ms for IQ4_XS/Q4_K. Not measure
 to read; in L2 they run as fast as 3 bits), more data than the SoC's shared cache could hold, the
 Hadamard transforms, and several tokens at once (prompts).
 
+### Complete experts and batches (2026-12-15, release `exl3-npu-test4`)
+
+`htp/exl3-expert.h`: gate, up, SiLU and down with ExLlamaV3's scales and 128-point Hadamard transforms, checked on a
+CPU against ExLlamaV3's own scalar functions (`tests/exl3/expert/README.md`) and on the NPU against the CPU, for
+layer 0 expert 0 of three quants of `turboderp/Qwen4-35B-A3B-exl3`. Copies of it fill memory as a token's experts do.
+
+| an expert's whole work, ms a token (320 experts, 8 threads) | 3 bits (3.17 bpw) | 3.5 (3.65) | 4 (4.17) |
+|---|---|---|---|
+| x in one int8 row, weights through DMA | **7.3** | **8.3** | **7.3-8.9** |
+| x in two int8 rows (15 bits) | 11.6-12.7 | 11.7 | 11.2-12.4 |
+| one row, weights through l2fetch | 13.7-13.9 | 19.6-19.8 | 14.6-16.1 |
+| one row, DMA, 64 experts a run (72-96 MB) | 7.4 | 8.3 | 7.4 |
+| 8 rows at once, the kernel alone | 6.2-6.3 | 6.1-6.3 | 5.8-5.9 |
+| **32 tokens, weights unpacked to HMX tiles** | **0.82** | **0.84** | **0.88-0.90** |
+
+- Today's expert matmul takes 12.6 ms a token (IQ4_XS gate + up, Q4_K down; from the op profile in the server, so
+  with the op queue's overhead, which this test does not have).
+- **The weights have to come through DMA into VTCM**, as the backend's do. With l2fetch threads 5-8 add little.
+  The 96 G weights/s above were measured on 9 MB and l2fetch, partly from the SoC's cache; from DDR that
+  path gives 48-73. DMA gives 126-144 for the kernel alone.
+- Error against ExLlamaV3 in float: one int8 row 1.2-1.6 %, two rows 0.01 %, HMX fp16 0.05 %. The quantization itself
+  is 11-12 % at 3.65 bpw. ExLlamaV3 takes two rows when over 1/16 of x would round to zero; the
+  synthetic x here never asked for it. How often the model's own activations do is not known.
+- The NPU and the CPU agree to 5e-7, but for one token at 4 bits with one value 8e-6 from a rounding tie: they round it
+  differently, 9e-4 of that output.
+- A batch of 32 tokens: unpacking 26-31 us an expert, transforms 46-49, HMX 10. The stages run one after the
+  other here. Real batches spread unevenly over the experts, and an expert with few tokens costs as much to unpack.
+
 ## Not measured
 
 Power and temperature: `/sys/class/power_supply/battery` is permission-denied from Termux on this
