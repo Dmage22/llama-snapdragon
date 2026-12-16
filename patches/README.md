@@ -111,3 +111,18 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   thread: 6.8 ms of a token's ~159 on the Fold 8. The fallback is now one `mul` per tap over whole rows, and
   their sum: the same result (`tests/ple-conv/ple_conv.c`; and with
   `GGML_HEXAGON_OPLOWER=0` the whole model's predictions are the same before and after).
+
+- `0004-exl3-experts.patch`: experts in EXL3, ExLlamaV3's weight format
+  ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT, by turboderp), on the NPU. Only the
+  experts: they are nearly all that is read from storage while writing, and EXL3 keeps more quality in fewer bits.
+  - `convert_exl3_experts.py` (Python's standard library only) puts the experts of an ExLlamaV3 model into a GGUF of
+    the same model and copies everything else; from a folder, or straight from Hugging Face, where it downloads just
+    the experts, and goes on where it was interrupted.
+  - ggml: the types `EXL3_3`, `EXL3_3H` and `EXL3_4` (3, 3.5 and 4 bits, `ggml/src/ggml-exl3.h`), whole expert matrices
+    with their scales, for `MUL_MAT_ID` only. The CPU has a plain reference (`ggml-cpu/exl3.c`), which agrees with
+    ExLlamaV3's own functions to 2e-6.
+  - Hexagon (v79 and up): `htp/exl3-ops.c`. Experts with one token are decoded while they are multiplied (HVX, x in
+    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens.
+  - MoE cache: the file holds these experts as the NPU reads them, each at a multiple of 4 KiB, so they need no tiles
+    file (`LLAMA_MOE_CACHE_TILES`): uploads and prompts on the NPU read the model file itself.
+  - `llama-exl3-check -m model.gguf` compares the device with the CPU's reference on a model's own experts.

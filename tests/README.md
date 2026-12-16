@@ -57,3 +57,8 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   Build it against a llama.cpp build's `ggml-cpu` and `ggml-base` (or `ggml` with `-DHTP` to run on the NPU);
   `ple_conv [tokens] [sequences] [repeats]` prints the errors and times.
   `PLE_WEIGHTS=<dir>` takes the model's `ple_conv1d.bin` and `ple_norm_conv.bin` (raw tensors) instead of random ones.
+- `exl3/` (patch 0004): `mktest.py` makes a small model (the one expert of `exl3-test`'s data, rolled to give others)
+  to convert with `convert_exl3_experts.py`; `llama-exl3-check -m exl3.gguf -x ref.bin` then compares ggml's CPU
+  reference, and the NPU if there is one, with ExLlamaV3's own outputs. `emu/build.sh` builds the NPU's operation for
+  the CPU with its threads, DMA and matrix unit emulated, and compares it with the reference: it found the one mix-up
+  of the pipeline's buffers before the code ever ran on a phone.
