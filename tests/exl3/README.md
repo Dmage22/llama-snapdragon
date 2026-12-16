@@ -70,7 +70,5 @@ pays from about 21 G weights/s (48 ms). Mode 0 shows the raw decode rate, mode 2
 MHz column is the thread's cycles over the DSP timer, that is the clock the test actually got.
 
 Status: PC checks pass for all 14 cases (3 real matrices, 11 random rates). Phone (Galaxy Z Fold 8,
-2026-12-15): all values correct, fused GEMV 2.5 G weights/s on one thread, 12.6 on six; the numbers and
-what they mean are in `docs/galaxy-z-fold8.md`. Known small things: `exl3-npu-test.cpp` has an unused
-variable `tb` (a warning in the build log); the fused GEMV's work units (column groups × kt slices)
-don't always divide over the threads (down_proj on 6 threads).
+2026-12-15): all values correct; the first kernel 12.6 G weights/s on six threads, the unrolled one 96 on eight
+over 24 matrices. The numbers and what they mean are in `docs/galaxy-z-fold8.md`.

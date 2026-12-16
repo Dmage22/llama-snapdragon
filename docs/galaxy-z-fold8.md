@@ -112,6 +112,24 @@ accumulator chain per column in between). Unrolling the positions, hoisting the 
 keeping several accumulators in flight are the next steps if the format is pursued. Q3_K experts
 (3.44 bpw), which the backend already runs, promise a similar saving without a new kernel, at some quality.
 
+### The unrolled kernel (2026-12-15, release `exl3-npu-test2`)
+
+`htp/exl3-fast.h` does the same work with one shift, one `vmpyie` and one `vrmpyacc` per 32 weights, every index
+and shift a compile-time constant (~480 packets per 8,192 weights). All values correct: the three real
+matrices and the rates 2, 2.5, 3, 3.5, 4, 5. The same 2048 × 512 matrix at 3 bits, G weights/s:
+
+| | 1 thread | 4 | 6 | 8 |
+|---|---|---|---|---|
+| first kernel, one matrix in L2 | 2.45 | 9.5 | 12.6 | 14.9 |
+| **unrolled, one matrix in L2** | **12.9** | 43.7 | 57.3 | 65.1 |
+| **unrolled, 24 matrices (9.2 MB), prefetched** | **18.4** | 65.3 | 87.0 | **96.4** |
+
+(One matrix takes 16 µs on 8 threads, so starting them weighs on that row.) `down_proj`, 24 matrices:
+17.8 on one thread, 93.6 on six, 88.4 on eight. So a token's 1.0 G expert weights take **~10.7 ms** at 3 bits,
+where the backend's own expert matmul takes 12.6 ms for IQ4_XS/Q4_K. Not measured: 3.5 and 4 bits from memory (more
+to read; in L2 they run as fast as 3 bits), more data than the SoC's shared cache could hold, the
+Hadamard transforms, and several tokens at once (prompts).
+
 ## Not measured
 
 Power and temperature: `/sys/class/power_supply/battery` is permission-denied from Termux on this
