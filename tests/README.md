@@ -57,8 +57,13 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   Build it against a llama.cpp build's `ggml-cpu` and `ggml-base` (or `ggml` with `-DHTP` to run on the NPU);
   `ple_conv [tokens] [sequences] [repeats]` prints the errors and times.
   `PLE_WEIGHTS=<dir>` takes the model's `ple_conv1d.bin` and `ple_norm_conv.bin` (raw tensors) instead of random ones.
-- `exl3/` (patch 0004): `mktest.py` makes a small model (the one expert of `exl3-test`'s data, rolled to give others)
-  to convert with `convert_exl3_experts.py`; `llama-exl3-check -m exl3.gguf -x ref.bin` then compares ggml's CPU
-  reference, and the NPU if there is one, with ExLlamaV3's own outputs. `emu/build.sh` builds the NPU's operation for
-  the CPU with its threads, DMA and matrix unit emulated, and compares it with the reference: it found the one mix-up
-  of the pipeline's buffers before the code ever ran on a phone.
+- `exl3/` (patch 0004): `mktest.py` makes a small model (the one expert of `exl3-test`'s data, rolled to give others;
+  with `--dense owner/name@branch`, layer 0's dense matrices and a slice of the output head of a Hugging Face EXL3
+  model too) to convert with `convert_exl3_weights.py`; `mkref.py` (needs torch and exllamav3) writes ExLlamaV3's
+  own outputs for the dense tensors. `llama-exl3-check -m exl3.gguf -x ref.bin` (the experts) and
+  `-w <name> -x dense-ref/<name>.bin` then compare ggml's CPU reference, and the NPU if there is one, with them.
+  `emu/build.sh` builds the NPU's operations for the CPU (x86 or arm64) with their threads, DMA and matrix unit
+  emulated; `run exl3.gguf [experts|dense]` compares them with the reference under every order the transfers may
+  complete in. It found the one mix-up of the expert pipeline's buffers before the code ever ran on a phone, and two
+  of the dense path's: a ring item read after its slot had been recycled, and an output staging area reused while a
+  DMA still read it.

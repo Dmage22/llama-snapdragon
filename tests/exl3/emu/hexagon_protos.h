@@ -1,4 +1,4 @@
-// The few HVX intrinsics exl3-fast.h uses, for any CPU (clang/gcc vectors)
+// The HVX intrinsics the EXL3 kernels and ops use, for any CPU (clang/gcc vectors)
 #pragma once
 #include "hexagon_types.h"
 #define EMU static inline __attribute__((always_inline)) HVX_Vector
@@ -43,7 +43,7 @@ EMU Q6_Vuw_vrmpy_VubRub(HVX_Vector u, uint32_t r) {
     return x;
 }
 EMU Q6_Vh_vsub_VhVh(HVX_Vector a, HVX_Vector b) { return (HVX_Vector) ((EmuH) a - (EmuH) b); }
-EMU Q6_Vhf_equals_Vh(HVX_Vector a) { EmuH r; for (int i = 0; i < 64; i++) { __fp16 f = (__fp16) (int16_t) ((EmuH) a)[i]; uint16_t h; __builtin_memcpy(&h, &f, 2); r[i] = h; } return (HVX_Vector) r; }
+EMU Q6_Vhf_equals_Vh(HVX_Vector a) { EmuH r; for (int i = 0; i < 64; i++) { emu_f16 f = (emu_f16) (int16_t) ((EmuH) a)[i]; uint16_t h; __builtin_memcpy(&h, &f, 2); r[i] = h; } return (HVX_Vector) r; }
 EMU Q6_V_lo_W(HVX_VectorPair p) { return p.v[0]; }
 EMU Q6_V_hi_W(HVX_VectorPair p) { return p.v[1]; }
 static inline HVX_VectorPair Q6_W_vshuff_VVR(HVX_Vector hi, HVX_Vector lo, int r) {  // r = -4 only: words of lo and hi in turn

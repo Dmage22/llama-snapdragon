@@ -112,17 +112,30 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   their sum: the same result (`tests/ple-conv/ple_conv.c`; and with
   `GGML_HEXAGON_OPLOWER=0` the whole model's predictions are the same before and after).
 
-- `0004-exl3-experts.patch`: experts in EXL3, ExLlamaV3's weight format
-  ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT, by turboderp), on the NPU. Only the
-  experts: they are nearly all that is read from storage while writing, and EXL3 keeps more quality in fewer bits.
-  - `convert_exl3_experts.py` (Python's standard library only) puts the experts of an ExLlamaV3 model into a GGUF of
-    the same model and copies everything else; from a folder, or straight from Hugging Face, where it downloads just
-    the experts, and goes on where it was interrupted.
-  - ggml: the types `EXL3_3`, `EXL3_3H` and `EXL3_4` (3, 3.5 and 4 bits, `ggml/src/ggml-exl3.h`), whole expert matrices
-    with their scales, for `MUL_MAT_ID` only. The CPU has a plain reference (`ggml-cpu/exl3.c`), which agrees with
-    ExLlamaV3's own functions to 2e-6.
+- `0004-exl3-weights.patch`: the weights in EXL3, ExLlamaV3's format
+  ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT, by turboderp), on the NPU: the
+  experts, which are nearly all that is read from storage while writing, and the dense matrices (the attention and
+  SSM projections, the shared experts, the output head), which are what stays in RAM. EXL3 keeps more quality in
+  fewer bits than the GGUF quantizations.
+  - `convert_exl3_weights.py` (Python's standard library only) puts the EXL3 matrices of an ExLlamaV3 model into a
+    GGUF of the same model and copies everything else; both from a folder or straight from Hugging Face, where it
+    downloads just what it uses, and it goes on where it was interrupted. A GGUF tensor that llama.cpp's converter
+    fused from several matrices (`attn_qkv_gate` = [qkv | z]) becomes one tensor whose column groups carry their own
+    input scales; where that converter reorders the heads of the linear attention (V heads grouped by K head), the
+    same reorder is applied here, whole 128-blocks at a time, which EXL3's blockwise Hadamard transforms allow.
+    `--experts-only` leaves the dense matrices as they are; `--dry-run` prints the mapping.
+  - ggml: the types `EXL3_3`, `EXL3_3H`, `EXL3_4` ... `EXL3_8` (3 to 8 bits, `ggml/src/ggml-exl3.h`): a slice is
+    the interleaved trellis, then for each column group of 512 outputs its input scales and its output scales;
+    k from 512 to 4096 in multiples of 128, n a multiple of 512. `MUL_MAT_ID` (the experts) and `MUL_MAT` (the dense
+    matrices). The CPU has a plain reference (`ggml-cpu/exl3.c`): 2e-6 from ExLlamaV3's own forward on the experts,
+    1e-3 from its fp16 reconstruction of the dense matrices (the rounding is its).
   - Hexagon (v79 and up): `htp/exl3-ops.c`. Experts with one token are decoded while they are multiplied (HVX, x in
-    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens.
+    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens. A
+    dense matrix with one or two rows goes the HVX way, a (row, column group) a unit; with more rows, rounds of up to
+    four column groups that share their input scales are decoded into HMX tiles once and multiplied by the rows in
+    chunks of 32.
   - MoE cache: the file holds these experts as the NPU reads them, each at a multiple of 4 KiB, so they need no tiles
     file (`LLAMA_MOE_CACHE_TILES`): uploads and prompts on the NPU read the model file itself.
-  - `llama-exl3-check -m model.gguf` compares the device with the CPU's reference on a model's own experts.
+  - `llama-exl3-check -m model.gguf` compares the device with the CPU's reference on a model's own experts;
+    `-w <name>` or `-w dense` on its dense matrices; `-x` against ExLlamaV3's outputs (`tests/exl3/mkref.py` writes
+    them); `-p plain.gguf` against the same tensor of a plain quantization of the model.
