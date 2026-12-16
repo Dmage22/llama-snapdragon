@@ -1,9 +1,9 @@
 diff --git a/convert_exl3_experts.py b/convert_exl3_experts.py
 new file mode 100644
-index 0000000..e58e79d
+index 000000000..51564a01f
 --- /dev/null
 +++ b/convert_exl3_experts.py
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,430 @@
 +#!/usr/bin/env python3
 +"""Puts the EXL3 experts of an ExLlamaV3 model into a GGUF of the same model.
 +
@@ -14,14 +14,17 @@ index 0000000..e58e79d
 +  convert_exl3_experts.py --gguf model-00001-of-00002.gguf --exl3 turboderp/Qwen4-35B-A3B-exl3@3.65bpw_h5_ng8 --out new-00001-of-00002.gguf
 +
 +--exl3 is a directory with the model's safetensors, or a Hugging Face repository (owner/name@branch), of which only
-+the experts are downloaded, 64 MB at a time. An interrupted run goes on where it stopped when started again.
++the experts are downloaded, 64 MB at a time. --gguf too can be on Hugging Face (owner/name@branch:path/in/repo):
++then only its other tensors are downloaded, a few GB. An interrupted run goes on where it stopped when started again.
 +Of a split GGUF only the part with the experts is rewritten; the other parts go next to it under the new name.
 +"""
 +import argparse
 +import array
++import io
 +import json
 +import os
 +import re
++import shutil
 +import struct
 +import sys
 +import time
@@ -37,37 +40,85 @@ index 0000000..e58e79d
 +GGUF_U32, GGUF_STRING, GGUF_ARRAY = 4, 8, 9
 +
 +
++def http_get(url, first=None, n=None):
++    """A whole URL, or n bytes of it from first; tries again after a dropped connection"""
++    for attempt in range(8):
++        try:
++            headers = dict(USER_AGENT)
++            if n is not None:
++                headers["Range"] = "bytes=%d-%d" % (first, first + n - 1)
++            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
++                if n is None:
++                    return r.read()
++                if r.status != 206:
++                    sys.exit("%s: the server does not send byte ranges (status %d)" % (url, r.status))
++                buf = bytearray(n)
++                view, done = memoryview(buf), 0
++                while done < n:
++                    got = r.readinto(view[done:])
++                    if not got:
++                        raise OSError("connection closed after %d of %d bytes" % (done, n))
++                    done += got
++                return buf
++        except (urllib.error.URLError, OSError) as e:
++            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
++                raise
++            print("  %s, trying again" % e, file=sys.stderr)
++            time.sleep(min(60, 2 ** attempt))
++    sys.exit("gave up on %s" % url)
++
++
++class Blob:
++    """Byte ranges of one file, local or on Hugging Face (owner/name@branch:path/in/repo)."""
++
++    def __init__(self, where):
++        self.where = where
++        self.local = os.path.isfile(where)
++        if self.local:
++            self.size = os.path.getsize(where)
++            return
++        m = re.fullmatch(r"([\w.-]+/[\w.-]+)(?:@([\w./-]+))?:(.+)", where)
++        if not m:
++            sys.exit("%s is neither a file nor owner/name@branch:path" % where)
++        repo, branch, path = m.group(1), m.group(2) or "main", m.group(3)
++        folder = path.rsplit("/", 1)[0] if "/" in path else ""
++        listing = json.loads(http_get("https://huggingface.co/api/models/%s/tree/%s/%s" % (repo, branch, folder)))
++        sizes = {f["path"]: f["size"] for f in listing}
++        if path not in sizes:
++            sys.exit("%s has no %s" % (repo, path))
++        self.size = sizes[path]
++        self.url = "https://huggingface.co/%s/resolve/%s/%s" % (repo, branch, path)
++
++    def read(self, first, n):
++        n = min(n, self.size - first)
++        if n <= 0:
++            return b""
++        if self.local:
++            with open(self.where, "rb") as f:
++                f.seek(first)
++                buf = f.read(n)
++            if len(buf) != n:
++                sys.exit("%s is too short" % self.where)
++            return buf
++        return http_get(self.url, first, n)
++
++
 +class Gguf:
 +    """The header of a little endian GGUF v3 file: metadata as raw bytes, and the tensors."""
 +
-+    def __init__(self, path):
-+        self.path = path
-+        self.size = os.path.getsize(path)
-+        with open(path, "rb") as f:
-+            magic, version, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
-+            if magic != b"GGUF" or version != 3:
-+                sys.exit("%s is not a little endian GGUF v3 file" % path)
-+            self.kv = []
-+            self.align = 32
-+            for _ in range(n_kv):
-+                start = f.tell()
-+                key = self._string(f)
-+                kind = struct.unpack("<I", f.read(4))[0]
-+                value = self._skip(f, kind)
-+                end = f.tell()
-+                if key == "general.alignment":
-+                    self.align = struct.unpack("<I", value)[0]
-+                    continue
-+                f.seek(start)
-+                self.kv.append(f.read(end - start))
-+            infos = []
-+            for _ in range(n_tensors):
-+                name = self._string(f)
-+                n_dims = struct.unpack("<I", f.read(4))[0]
-+                ne = struct.unpack("<%dQ" % n_dims, f.read(8 * n_dims))
-+                kind, offs = struct.unpack("<IQ", f.read(12))
-+                infos.append([name, ne, kind, offs])
-+            data = pad(f.tell(), self.align)
++    def __init__(self, blob):
++        self.path = blob.where
++        self.size = blob.size
++        n_head = 4 << 20
++        while True:  # the header, read whole: a remote one is fetched in as few requests as its size allows
++            try:
++                data = self._parse(io.BytesIO(blob.read(0, n_head)))
++                break
++            except (struct.error, IndexError):
++                if n_head >= self.size:
++                    sys.exit("%s is not a GGUF file" % self.path)
++                n_head *= 4
++        n_tensors, infos = len(self.infos), self.infos
 +        # the size of a tensor is where the next one starts (with up to align - 1 bytes of padding)
 +        order = sorted(range(n_tensors), key=lambda i: infos[i][3])
 +        self.tensors = []
@@ -78,9 +129,39 @@ index 0000000..e58e79d
 +            end = infos[order[a + 1]][3] if a + 1 < n_tensors else self.size - data
 +            self.tensors[i] = {"name": name, "ne": ne, "type": kind, "at": data + offs, "size": end - offs}
 +
++    def _parse(self, f):
++        magic, version, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
++        if magic != b"GGUF" or version != 3:
++            sys.exit("%s is not a little endian GGUF v3 file" % self.path)
++        self.kv = []
++        self.align = 32
++        for _ in range(n_kv):
++            start = f.tell()
++            key = self._string(f)
++            kind = struct.unpack("<I", f.read(4))[0]
++            value = self._skip(f, kind)
++            end = f.tell()
++            if key == "general.alignment":
++                self.align = struct.unpack("<I", value)[0]
++                continue
++            f.seek(start)
++            self.kv.append(f.read(end - start))
++        self.infos = []
++        for _ in range(n_tensors):
++            name = self._string(f)
++            n_dims = struct.unpack("<I", f.read(4))[0]
++            ne = struct.unpack("<%dQ" % n_dims, f.read(8 * n_dims))
++            kind, offs = struct.unpack("<IQ", f.read(12))
++            self.infos.append([name, ne, kind, offs])
++        return pad(f.tell(), self.align)
++
 +    @staticmethod
 +    def _string(f):
-+        return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
++        n = struct.unpack("<Q", f.read(8))[0]
++        s = f.read(n)
++        if len(s) != n:
++            raise IndexError("short")
++        return s.decode("utf-8")
 +
 +    def _skip(self, f, kind):
 +        if kind == GGUF_STRING:
@@ -125,30 +206,7 @@ index 0000000..e58e79d
 +
 +    @staticmethod
 +    def _get(url, first=None, n=None):
-+        for attempt in range(8):
-+            try:
-+                headers = dict(USER_AGENT)
-+                if n is not None:
-+                    headers["Range"] = "bytes=%d-%d" % (first, first + n - 1)
-+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
-+                    if n is None:
-+                        return r.read()
-+                    if r.status != 206:
-+                        sys.exit("%s: the server does not send byte ranges (status %d)" % (url, r.status))
-+                    buf = bytearray(n)
-+                    view, done = memoryview(buf), 0
-+                    while done < n:
-+                        got = r.readinto(view[done:])
-+                        if not got:
-+                            raise OSError("connection closed after %d of %d bytes" % (done, n))
-+                        done += got
-+                    return buf
-+            except (urllib.error.URLError, OSError) as e:
-+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
-+                    raise
-+                print("  %s, trying again" % e, file=sys.stderr)
-+                time.sleep(min(60, 2 ** attempt))
-+        sys.exit("gave up on %s" % url)
++        return http_get(url, first, n)
 +
 +    def read(self, name, first, n):
 +        if self.local:
@@ -250,14 +308,15 @@ index 0000000..e58e79d
 +
 +def main():
 +    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-+    ap.add_argument("--gguf", required=True, help="the GGUF (the part with the experts)")
++    ap.add_argument("--gguf", required=True, help="the GGUF (the part with the experts): a file, or owner/name@branch:path on Hugging Face")
 +    ap.add_argument("--exl3", required=True, help="a directory, or owner/name@branch on Hugging Face")
 +    ap.add_argument("--out", required=True)
 +    ap.add_argument("--layers", type=int, help="convert only the first N layers, to try things out")
 +    ap.add_argument("--dry-run", action="store_true", help="check both models and print what would be written")
 +    args = ap.parse_args()
 +
-+    gguf = Gguf(args.gguf)
++    blob = Blob(args.gguf)
++    gguf = Gguf(blob)
 +    source = Source(args.exl3)
 +    experts = source.experts()
 +    by_name = {t["name"]: t for t in gguf.tensors}
@@ -326,8 +385,7 @@ index 0000000..e58e79d
 +            done = state["done"]
 +            print("going on, %d steps are done" % len(done))
 +    with open(part_path, "r+b" if done else "wb") as f:
-+        free = os.statvfs(os.path.dirname(os.path.abspath(args.out)))
-+        if not done and free.f_bavail * free.f_frsize < total + (1 << 30):
++        if not done and shutil.disk_usage(os.path.dirname(os.path.abspath(args.out))).free < total + (1 << 30):
 +            sys.exit("not enough space: %.1f GB needed" % (total / 1e9))
 +
 +        def finish(step):
@@ -341,19 +399,15 @@ index 0000000..e58e79d
 +        if "copy" not in done:
 +            f.write(header)
 +            f.truncate(total)
-+            with open(args.gguf, "rb") as src:
-+                for t in out:
-+                    if t["src"] is None:
-+                        continue
-+                    src.seek(t["src"])
-+                    f.seek(len(header) + t["offs"])
-+                    left = t["size"]
-+                    while left:
-+                        buf = src.read(min(left, 16 << 20))
-+                        if not buf:
-+                            sys.exit("%s is too short" % args.gguf)
-+                        f.write(buf)
-+                        left -= len(buf)
++            for t in out:
++                if t["src"] is None:
++                    continue
++                f.seek(len(header) + t["offs"])
++                for at in range(0, t["size"], 64 << 20):
++                    buf = blob.read(t["src"] + at, min(64 << 20, t["size"] - at))
++                    if len(buf) != min(64 << 20, t["size"] - at):
++                        sys.exit("%s is too short" % args.gguf)
++                    f.write(buf)
 +            finish("copy")
 +            print("copied the other tensors")
 +        places = {t["name"]: len(header) + t["offs"] for t in out}
@@ -381,7 +435,7 @@ index 0000000..e58e79d
 +if __name__ == "__main__":
 +    main()
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 85b13df..a39cb41 100644
+index 85b13dfa1..a39cb41a5 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,6 +260,10 @@ extern "C" {
@@ -396,7 +450,7 @@ index 85b13df..a39cb41 100644
          GGML_TYPE_COUNT   = 144,
      };
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 5069c81..1164ef9 100644
+index 5069c81c3..1164ef967 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
 @@ -34,6 +34,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
@@ -410,7 +464,7 @@ index 5069c81..1164ef9 100644
          ggml-cpu/traits.h
 diff --git a/ggml/src/ggml-cpu/exl3.c b/ggml/src/ggml-cpu/exl3.c
 new file mode 100644
-index 0000000..951f3bd
+index 000000000..951f3bd01
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/exl3.c
 @@ -0,0 +1,160 @@
@@ -576,7 +630,7 @@ index 0000000..951f3bd
 +}
 diff --git a/ggml/src/ggml-cpu/exl3.h b/ggml/src/ggml-cpu/exl3.h
 new file mode 100644
-index 0000000..7fb78f8
+index 000000000..7fb78f8e5
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/exl3.h
 @@ -0,0 +1,24 @@
@@ -605,7 +659,7 @@ index 0000000..7fb78f8
 +}
 +#endif
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 0f91921..2d71095 100644
+index 0f919217b..2d710953c 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -7,6 +7,7 @@
@@ -640,7 +694,7 @@ index 0f91921..2d71095 100644
                          const struct ggml_tensor * ids = node->src[2];
                          const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index c2a8876..ccd5ef0 100644
+index c2a887620..ccd5ef010 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -3,6 +3,7 @@
@@ -665,7 +719,7 @@ index c2a8876..ccd5ef0 100644
          case GGML_OP_FLASH_ATTN_EXT:
              // Q is read as F32 (a BF16 Q is not supported yet)
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 47a65b5..6c94985 100644
+index 47a65b528..6c949855c 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -6306,6 +6306,9 @@ void ggml_compute_forward_clamp(
@@ -680,7 +734,7 @@ index 47a65b5..6c94985 100644
          case GGML_TYPE_Q4_K:
 diff --git a/ggml/src/ggml-exl3.h b/ggml/src/ggml-exl3.h
 new file mode 100644
-index 0000000..1461b67
+index 000000000..1461b67eb
 --- /dev/null
 +++ b/ggml/src/ggml-exl3.h
 @@ -0,0 +1,104 @@
@@ -789,7 +843,7 @@ index 0000000..1461b67
 +
 +#endif // GGML_EXL3_H
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index b91567f..b3e9d6b 100644
+index b91567f6b..b3e9d6b95 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -740,6 +740,9 @@ static uint32_t ggml_backend_hexagon_pretile_version(void) {
@@ -860,7 +914,7 @@ index b91567f..b3e9d6b 100644
                    "please update hexagon_type to match ggml_type");
      static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
 diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
-index 367ee59..7e1c78d 100644
+index 367ee59a5..7e1c78d38 100644
 --- a/ggml/src/ggml-hexagon/htp-common.h
 +++ b/ggml/src/ggml-hexagon/htp-common.h
 @@ -3,6 +3,7 @@
@@ -872,7 +926,7 @@ index 367ee59..7e1c78d 100644
  #include <vector>
  
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
-index fdf1453..4d087c0 100644
+index fdf145336..4d087c0f1 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.cpp
 +++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
 @@ -825,6 +825,7 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a) {
@@ -884,7 +938,7 @@ index fdf1453..4d087c0 100644
          default:
              return false;
 diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
-index cf6f2d2..c7640fa 100644
+index cf6f2d2eb..c7640fa49 100644
 --- a/ggml/src/ggml-hexagon/htp-kparams.cpp
 +++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
 @@ -1204,6 +1204,38 @@ static bool htp_kparams_solve_smallk_mm(
@@ -953,7 +1007,7 @@ index cf6f2d2..c7640fa 100644
                  if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
                      return false;
 diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
-index 4bbf00d..17e86a2 100644
+index 4bbf00d34..17e86a205 100644
 --- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
 +++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
 @@ -26,6 +26,7 @@ add_library(${HTP_LIB} SHARED
@@ -966,7 +1020,7 @@ index 4bbf00d..17e86a2 100644
      binary-ops.c
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-kernels.h b/ggml/src/ggml-hexagon/htp/exl3-kernels.h
 new file mode 100644
-index 0000000..eef63b2
+index 000000000..eef63b2b8
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-kernels.h
 @@ -0,0 +1,420 @@
@@ -1392,7 +1446,7 @@ index 0000000..eef63b2
 +#endif // EXL3_KERNELS_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.c b/ggml/src/ggml-hexagon/htp/exl3-ops.c
 new file mode 100644
-index 0000000..60ca3ae
+index 000000000..60ca3aeb7
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-ops.c
 @@ -0,0 +1,503 @@
@@ -1901,7 +1955,7 @@ index 0000000..60ca3ae
 +#endif
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.h b/ggml/src/ggml-hexagon/htp/exl3-ops.h
 new file mode 100644
-index 0000000..e612d01
+index 000000000..e612d01fb
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-ops.h
 @@ -0,0 +1,81 @@
@@ -1987,7 +2041,7 @@ index 0000000..e612d01
 +
 +#endif // HTP_EXL3_OPS_H
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index a02d0f2..74c82a6 100644
+index a02d0f296..74c82a6a9 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
 @@ -40,6 +40,9 @@ enum htp_data_type {
@@ -2001,7 +2055,7 @@ index a02d0f2..74c82a6 100644
      HTP_TYPE_INVALID
  };
 diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.h b/ggml/src/ggml-hexagon/htp/htp-tensor.h
-index 43e3dec..81df0ae 100644
+index 43e3decf0..81df0aec5 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-tensor.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-tensor.h
 @@ -154,6 +154,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
@@ -2015,7 +2069,7 @@ index 43e3dec..81df0ae 100644
          case HTP_TYPE_Q4_0:
          case HTP_TYPE_IQ4_NL: return (ne00 / 32) * 18;
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-internal.h b/ggml/src/ggml-hexagon/htp/matmul-internal.h
-index 384cb58..30bbc1f 100644
+index 384cb5869..30bbc1f91 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-internal.h
 +++ b/ggml/src/ggml-hexagon/htp/matmul-internal.h
 @@ -743,4 +743,7 @@ struct htp_mmid_mapping {
@@ -2027,7 +2081,7 @@ index 384cb58..30bbc1f 100644
 +
  #endif // HTP_MATMUL_INTERNAL_H
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index deda354..68cc969 100644
+index deda354b5..68cc96959 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -1856,7 +1856,9 @@ int op_matmul_id(struct htp_ops_context * octx) {
@@ -2042,7 +2096,7 @@ index deda354..68cc969 100644
      } else {
          s = hvx_mm_matmul_id(octx, &map);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
-index 00a7289..0566989 100644
+index 00a728982..056698955 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
 @@ -64,6 +64,9 @@ enum htp_mm_kernel_type {
@@ -2056,7 +2110,7 @@ index 00a7289..0566989 100644
  
  static inline bool htp_mm_kernel_is_hmx_w8a8(int32_t kt) {
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index e19c41c..3d2b95b 100644
+index e19c41c7a..3d2b95b20 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
 @@ -5761,6 +5761,11 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
@@ -2072,7 +2126,7 @@ index e19c41c..3d2b95b 100644
              {
                  const ggml_fp8_e4m3_t * q = (const ggml_fp8_e4m3_t *) data;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 2fb0da7..d7bd44e 100644
+index 2fb0da7c8..d7bd44ee8 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -4,6 +4,7 @@
@@ -2109,7 +2163,7 @@ index 2fb0da7..d7bd44e 100644
          .type_name                = "q2_K",
          .blck_size                = QK_K,
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index e84fedf..6d8df7f 100644
+index e84fedfad..6d8df7f94 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
 @@ -7748,6 +7748,9 @@ class GGMLQuantizationType(IntEnum):
@@ -2134,7 +2188,7 @@ index e84fedf..6d8df7f 100644
  }
  
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index f54e565..3a5323d 100644
+index f54e565f5..3a5323d53 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -583,6 +583,7 @@ struct moe_cache_reader {
@@ -2278,7 +2332,7 @@ index f54e565..3a5323d 100644
              }
          }
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
-index 57d53df..f4ee258 100644
+index 57d53df25..f4ee258ad 100644
 --- a/tools/CMakeLists.txt
 +++ b/tools/CMakeLists.txt
 @@ -21,6 +21,7 @@ else()
@@ -2291,7 +2345,7 @@ index 57d53df..f4ee258 100644
          add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/chat ${CMAKE_BINARY_DIR}/ui/apps/chat)
 diff --git a/tools/exl3-check/CMakeLists.txt b/tools/exl3-check/CMakeLists.txt
 new file mode 100644
-index 0000000..0a30dae
+index 000000000..0a30dae3f
 --- /dev/null
 +++ b/tools/exl3-check/CMakeLists.txt
 @@ -0,0 +1,5 @@
@@ -2302,7 +2356,7 @@ index 0000000..0a30dae
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/tools/exl3-check/exl3-check.cpp b/tools/exl3-check/exl3-check.cpp
 new file mode 100644
-index 0000000..cc460b6
+index 000000000..cc460b676
 --- /dev/null
 +++ b/tools/exl3-check/exl3-check.cpp
 @@ -0,0 +1,288 @@
