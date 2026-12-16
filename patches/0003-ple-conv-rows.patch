@@ -1,0 +1,34 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..68654340a5349d0e25a7f3e6a34beaa6c94f710c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1805,14 +1805,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+         // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
+         conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+     } else {
+-        // some backends have no dilated depthwise conv, so they keep the im2col + mul_mat form
+-        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+-        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+-        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+-        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+-        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+-        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+-        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
++        // some backends have no dilated depthwise conv: sum one product per tap over whole [hc_dim] rows instead
++        // (im2col + mul_mat is hc_dim separate products of a [kern] row, one after another on the Hexagon backend)
++        ggml_tensor * wk = ggml_reshape_2d(ctx0, w, kern, hc_dim);
++        if (wk->type != GGML_TYPE_F32) {
++            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
++        }
++        wk = ggml_cont(ctx0, ggml_transpose(ctx0, wk));                  // [hc_dim, kern]
++        ggml_tensor * px = ggml_cont(ctx0, ggml_transpose(ctx0, padded)); // [hc_dim, hist + n_seq_tokens, n_seqs]
++
++        conv_out = nullptr;
++        for (int64_t k = 0; k < kern; ++k) {
++            ggml_tensor * xk = ggml_view_3d(ctx0, px, hc_dim, n_seq_tokens, n_seqs, px->nb[1], px->nb[2], k * dil * px->nb[1]);
++            ggml_tensor * yk = ggml_mul(ctx0, xk, ggml_view_1d(ctx0, wk, hc_dim, k * wk->nb[1]));
++            conv_out = conv_out ? ggml_add(ctx0, conv_out, yk) : yk;
++        }
+     }
+ 
+     conv_out = ggml_silu(ctx0, conv_out);

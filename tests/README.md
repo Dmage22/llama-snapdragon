@@ -53,3 +53,6 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON -
 cmake --build build --target llama-server test-llama-archs
 sh ../llama-snapdragon/tests/run.sh . build/bin
 ```
+- `ple-conv/ple_conv.c` (patch 0003): the PLE convolution in the old form and the new, against a plain loop.
+  Build it against a llama.cpp build's `ggml-cpu` and `ggml-base` (or `ggml` with `-DHTP` to run on the NPU);
+  `ple_conv [tokens] [sequences] [repeats]` prints the errors and times.
