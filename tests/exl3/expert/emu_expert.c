@@ -4,12 +4,14 @@
 #include "emu_hooks.h"
 #include "exl3-expert.h"
 static struct exl3_scratch S;
+static struct exl3_src SRC;
+static const uint8_t * W3[3];
 // prepared memory -> one token
 static void setup(struct exl3_expert * e, int bits, int hb, const uint8_t * w, const float * scales) {
     exl3_kernels_for(bits, hb, &e->kern); e->words32 = exl3_words32(bits, hb); e->hidden = 2048; e->ff = 512;
     const size_t one = (size_t) 128 * 32 * exl3_tile_bytes(bits, hb);
-    for (int i = 0; i < 3; i++) e->w[i] = w + i * one;
-    e->end = w + 3 * one;
+    for (int i = 0; i < 3; i++) W3[i] = w + i * one;
+    SRC.p = w; SRC.bytes = one / 16; e->src = &SRC;
     e->in[0] = (const HVX_Vector *) scales; e->out[0] = e->in[0] + 64; e->in[1] = e->out[0] + 16; e->out[1] = e->in[1] + 64; e->in[2] = e->out[1] + 16; e->out[2] = e->in[2] + 16;
     exl3_had_init(&S.had);
 }
@@ -33,7 +35,7 @@ void emu_hmx(int bits, int hb, const uint8_t * w, const float * scales, const fl
     static float sc[3][32] ; static HVX_Vector h[2][32][64], a[32][16];
     for (int m = 0; m < 3; m++) {
         const int k = m == 2 ? 512 : 2048, n = m == 2 ? 2048 : 512, tk = k / 16;
-        for (int cg = 0; cg < n / 512; cg++) e.kern.hmx((const HVX_Vector *) (e.w[m] + (size_t) cg * tk * e.words32 * 128), 0, tk, k / 32, W + (size_t) cg * 16 * (k / 32) * 16);
+        for (int cg = 0; cg < n / 512; cg++) e.kern.hmx((const HVX_Vector *) (W3[m] + (size_t) cg * tk * e.words32 * 128), 0, tk, k / 32, W + (size_t) cg * 16 * (k / 32) * 16);
         for (int t = 0; t < 32; t += 2) { const HVX_Vector * p = m == 2 ? a[t] : (const HVX_Vector *) (x + t * 2048), * q = m == 2 ? a[t + 1] : p + 64; exl3_hmx_in(&S, p, q, e.in[m], k, t, A, &sc[m][t]); }
         mm(W, A, k, n, O);
         for (int t = 0; t < 32; t += 2) { HVX_Vector * d = h[m & 1][t], * d2 = h[m & 1][t + 1]; exl3_hmx_out(&S, O, t, e.out[m], n, &sc[m][t], d, d2); }
