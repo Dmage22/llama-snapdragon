@@ -109,4 +109,5 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   dilation 3, 8,192 channels). Backends without a dilated `CONV_2D_DW` (Hexagon has it for one memory layout
   only) got im2col + `mul_mat`, which Hexagon runs as 8,192 products of 4 weights, one after another on one
   thread: 6.8 ms of a token's ~159 on the Fold 8. The fallback is now one `mul` per tap over whole rows, and
-  their sum: the same result (`tests/ple-conv/ple_conv.c`, max error 2.4e-07 either way).
+  their sum: the same result (`tests/ple-conv/ple_conv.c`; and with
+  `GGML_HEXAGON_OPLOWER=0` the whole model's predictions are the same before and after).

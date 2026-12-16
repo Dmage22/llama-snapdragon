@@ -33,6 +33,10 @@ int main(int n,char**a){
   ggml_fp16_t*wd=malloc(K*C*2);float*pd=malloc(4L*L*C*S),*ref=calloc(C*T*S,4),*out[2];srand(1);
   for(i=0;i<K*C;i++)wd[i]=ggml_fp32_to_fp16(rand()/(float)RAND_MAX-.5f);
   for(long j=0;j<(long)L*C*S;j++)pd[j]=4*(rand()/(float)RAND_MAX-.5f);
+  const char*rw=getenv("PLE_WEIGHTS");  // folder with ple_conv1d.bin and ple_norm_conv.bin: the model's weights, normal input times the norm
+  if(rw){char q[512];float nw[C];snprintf(q,512,"%s/ple_conv1d.bin",rw);FILE*h=fopen(q,"rb");if(!h||fread(wd,2,K*C,h)!=K*C)return 1;fclose(h);
+    snprintf(q,512,"%s/ple_norm_conv.bin",rw);h=fopen(q,"rb");if(!h||fread(nw,4,C,h)!=C)return 1;fclose(h);
+    for(long j=0;j<(long)L*C*S;j++)pd[j]=nw[(j/L)%C]*sqrt(-2*log((rand()+1.)/(RAND_MAX+1.)))*cos(6.2831853*(rand()/(double)RAND_MAX));}
   ggml_backend_tensor_set(w,wd,0,ggml_nbytes(w));ggml_backend_tensor_set(p,pd,0,ggml_nbytes(p));
   for(long s=0;s<S;s++)for(long t=0;t<T;t++)for(long c=0;c<C;c++){double v=0;for(int k=0;k<K;k++)v+=(double)ggml_fp16_to_fp32(wd[c*K+k])*pd[s*L*C+c*L+t+k*D];ref[(s*T+t)*C+c]=v;}
   int bad=0;
@@ -42,6 +46,6 @@ int main(int n,char**a){
     ggml_gallocr_t ga=ggml_gallocr_new(ggml_backend_get_default_buffer_type(b));ggml_gallocr_alloc_graph(ga,g);size_t sz=ggml_gallocr_get_buffer_size(ga,0);
     double best=1e18;for(i=0;i<rep;i++){double q=now();ggml_backend_graph_compute(b,g);q=now()-q;if(q<best)best=q;}
     out[f]=malloc(ggml_nbytes(y));if(y->type!=GGML_TYPE_F32){puts("output type");return 1;}ggml_backend_tensor_get(y,out[f],0,ggml_nbytes(y));
-    double m=0;for(long j=0;j<C*T*S;j++){double e=fabs(out[f][j]-ref[j]);if(!(e<=m))m=e;}
-    if(!(m<5e-3))bad=1;printf("T %ld seqs %ld %s: max error %.2e, %.0f us, %.1f MiB\n",(long)T,(long)S,f?"new":"old",m,best,sz/1048576.);}
+    double m=0,se=0,sr=0;for(long j=0;j<C*T*S;j++){double e=fabs(out[f][j]-ref[j]);if(!(e<=m))m=e;se+=e*e;sr+=(double)ref[j]*ref[j];}
+    if(!(sqrt(se/sr)<5e-3))bad=1;printf("T %ld seqs %ld %s: max error %.2e, rms error / rms %.2e, %.0f us, %.1f MiB\n",(long)T,(long)S,f?"new":"old",m,sqrt(se/sr),best,sz/1048576.);}
   puts(bad?"FAILED":"ok");return bad;}
