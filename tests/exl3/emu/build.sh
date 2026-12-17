@@ -20,7 +20,7 @@ for h in hex-utils hmx-queue hmx-utils htp-ctx matmul-ops matmul-internal work-q
 done
 sed '/pragma clang loop unroll/d; s/__asm__ volatile("" ::: "memory");//' "$H/exl3-kernels.h" > "$out/src/exl3-kernels.h"
 sed -e '/HMX_SET_BIAS/d; /syncht/d' -e 's/asm volatile(HMX_CLRACC_F16());/memset(emu_acc, 0, sizeof(emu_acc));/' \
-  -e 's/asm volatile(HMX_LOAD_MPY_DEEP_F16.*"r"(act + d \* 16), "r"(\(.*\)));/(void) range; emu_mpy(act + d * 16, \1, (int) cnt);/' \
+  -e 's/asm volatile(HMX_LOAD_MPY_DEEP_F16.*"r"(\([a-z]*\) + d \* 16), "r"(\(.*\)));/(void) range; emu_mpy(\1 + d * 16, \2, (int) cnt);/' \
   -e 's/asm volatile(HMX_STORE_AFTER_F16.*/emu_store(out + c * 16, scales);/' "$H/exl3-ops.c" > "$out/src/exl3-ops.c"
 libs=${LIBS:--L$build/bin -lggml -lggml-base -lggml-cpu -Wl,-rpath,$build/bin}
 flags="${SAN:-} -g $arch -Wno-psabi -I$out/src -I$1/ggml/src -I$1/ggml/include"

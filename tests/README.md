@@ -66,4 +66,6 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   emulated; `run exl3.gguf [experts|dense]` compares them with the reference under every order the transfers may
   complete in (`EMU_SPAD=0`: without the DDR scratch, so that the one-row paths fall back to VTCM). It found the one mix-up of the expert pipeline's buffers before the code ever ran on a phone, and two
   of the dense path's: a ring item read after its slot had been recycled, and an output staging area reused while a
-  DMA still read it.
+  DMA still read it. Convert the test model twice, plainly (gate and up as one `ffn_gate_up_exps`) and with
+  `--separate-gate-up`: `run` takes whichever expert tensors a model has, and `llama-exl3-check -m fused.gguf -p
+  separate.gguf` must find the two equal (difference 0).

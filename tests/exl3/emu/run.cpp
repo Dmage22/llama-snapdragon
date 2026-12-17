@@ -52,7 +52,7 @@ int main(int argc, char ** argv) {
     ggml_context * gc = nullptr; gguf_context * g = gguf_init_from_file(argv[1], { false, &gc }); std::mt19937 rng(5); std::normal_distribution<float> nd; int bad = 0;
     const std::string what = argc > 2 ? argv[2] : "all";
     if (!g) { printf("can't read %s\n", argv[1]); return 1; }
-    if (what != "dense") for (const char * name : { "blk.0.ffn_gate_exps.weight", "blk.1.ffn_down_exps.weight" }) {
+    if (what != "dense") for (const char * name : { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_gate_up_exps.weight", "blk.1.ffn_down_exps.weight" }) {  // whichever the model has
         ggml_tensor * W = ggml_get_tensor(gc, name); if (!W) continue; const int k = W->ne[0], n = W->ne[1], E = W->ne[2];
         for (int T : { 1, 2, 3, 33, 100 }) for (int nth : { 8, 6, 3, 1 }) for (int f16 = 0; f16 < 2; f16++) for (emu_mode = 0; emu_mode < 3; emu_mode++) {
             if (nth < 8 && (T == 1 || T == 100) && emu_mode) continue;
@@ -71,7 +71,7 @@ int main(int argc, char ** argv) {
             htp_mmid_mapping m = {}; m.ids_data = (int32_t *) ids->data; std::vector<uint32_t> cnt(E); std::vector<mmid_row_mapping> mr;
             if (rows) { m.mapping_stride = T; mr.resize((size_t) E * T); for (int t = 0; t < T; t++) for (int i = 0; i < U; i++) { int e = m.ids_data[t * U + i]; if (e >= 0) mr[e * T + cnt[e]++] = { (uint32_t) i, (uint32_t) t }; } m.matrix_row_counts = cnt.data(); m.matrix_rows = mr.data(); }
             const int st = exl3_matmul_id(&oc, &m); double e, wr; errors(ya, f16, (const float *) y->data, (int64_t) U * T, n, &e, &wr); const unsigned mx = dma_check(bad); if (oc.ddr_spad_used) { printf("DDR scratch not given back\n"); bad++; }
-            const bool ok = st == HTP_STATUS_OK && wr < 0.05; bad += !ok; if (!ok || (emu_mode == 0 && nth == 8)) printf("%-28s %3d tokens %d threads %s mode %d: status %d error %.5f worst %.5f, VTCM %.2f MB, DMA depth %u %s\n", name, T, nth, f16 ? "f16" : "f32", emu_mode, st, e, wr, lay.size / 1048576.0, mx, ok ? "ok" : "WRONG");
+            const bool ok = st == HTP_STATUS_OK && wr < 0.05 && lay.size <= VTCM_BUDGET; bad += !ok; if (!ok || (emu_mode == 0 && nth == 8)) printf("%-28s %3d tokens %d threads %s mode %d: status %d error %.5f worst %.5f, VTCM %.2f MB (%u groups a round), DMA depth %u %s\n", name, T, nth, f16 ? "f16" : "f32", emu_mode, st, e, wr, lay.size / 1048576.0, lay.n_cg_round, mx, ok ? "ok" : "WRONG");
             emu_free(xa); emu_free(ya); emu_free(hc.vtcm_base); ggml_free(ctx);
         }
     }

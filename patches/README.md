@@ -123,14 +123,19 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     fused from several matrices (`attn_qkv_gate` = [qkv | z]) becomes one tensor whose column groups carry their own
     input scales; where that converter reorders the heads of the linear attention (V heads grouped by K head), the
     same reorder is applied here, whole 128-blocks at a time, which EXL3's blockwise Hadamard transforms allow.
-    `--experts-only` leaves the dense matrices as they are; `--dry-run` prints the mapping.
+    The experts' gate and up are written the same way as one tensor, `ffn_gate_up_exps` = [gate | up], which
+    llama.cpp runs as one matmul: an expert streamed from storage is then two reads instead of three, and the reads
+    are what bounds the writing speed (`--separate-gate-up` keeps them apart). `--experts-only` leaves the dense
+    matrices as they are; `--dry-run` prints the mapping.
   - ggml: the types `EXL3_3`, `EXL3_3H`, `EXL3_4` ... `EXL3_8` (3 to 8 bits, `ggml/src/ggml-exl3.h`): a slice is
     the interleaved trellis, then for each column group of 512 outputs its input scales and its output scales;
     k from 512 to 4096 in multiples of 128, n a multiple of 512. `MUL_MAT_ID` (the experts) and `MUL_MAT` (the dense
     matrices). The CPU has a plain reference (`ggml-cpu/exl3.c`): 2e-6 from ExLlamaV3's own forward on the experts,
     1e-3 from its fp16 reconstruction of the dense matrices (the rounding is its).
   - Hexagon (v79 and up): `htp/exl3-ops.c`. Experts with one token are decoded while they are multiplied (HVX, x in
-    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens. The int8 rows
+    one or two int8 rows as in ExLlamaV3), those with more are decoded into HMX tiles once for up to 32 tokens, a
+    round of column groups (2 MiB of tiles) at a time; a column group with input scales of its own (the up half of a
+    fused expert) gets its own transform of the input in either path. The int8 rows
     lie in the context's DDR scratch, not in VTCM: the kernel reads them with scalar loads, which bypass the caches there. A
     dense matrix with one or two rows goes the HVX way, a (row, column group) a unit; with more rows, rounds of up to
     four column groups that share their input scales are decoded into HMX tiles once and multiplied by the rows in
@@ -139,4 +144,5 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     file (`LLAMA_MOE_CACHE_TILES`): uploads and prompts on the NPU read the model file itself.
   - `llama-exl3-check -m model.gguf` compares the device with the CPU's reference on a model's own experts;
     `-w <name>` or `-w dense` on its dense matrices; `-x` against ExLlamaV3's outputs (`tests/exl3/mkref.py` writes
-    them); `-p plain.gguf` against the same tensor of a plain quantization of the model.
+    them); `-p plain.gguf` against the same tensor of a plain quantization of the model (or of the same EXL3 weights
+    converted with `--separate-gate-up`, which a fused model must match exactly).

@@ -1,9 +1,9 @@
 diff --git a/convert_exl3_weights.py b/convert_exl3_weights.py
 new file mode 100644
-index 000000000..1f1eba5eb
+index 000000000..77ba90d71
 --- /dev/null
 +++ b/convert_exl3_weights.py
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,610 @@
 +#!/usr/bin/env python3
 +"""Puts the EXL3 weights of an ExLlamaV3 model into a GGUF of the same model.
 +
@@ -25,6 +25,10 @@ index 000000000..1f1eba5eb
 +column group of 512 outputs carrying its own input scales; and where llama.cpp's converter reorders the heads of the
 +linear attention (V heads grouped by K head -> tiled), the same reorder is applied here, whole 128-blocks at a time,
 +which the blockwise Hadamard transforms of EXL3 allow.
++
++The experts' gate and up are written as one tensor the same way, blk.N.ffn_gate_up_exps = [gate | up] (llama.cpp
++runs it as one matmul and splits the result), so that an expert streamed from storage is two reads, not three.
++--separate-gate-up keeps them apart, as the GGUF has them.
 +"""
 +import argparse
 +import array
@@ -423,6 +427,7 @@ index 000000000..1f1eba5eb
 +    ap.add_argument("--out", required=True)
 +    ap.add_argument("--layers", type=int, help="convert only the first N layers, to try things out")
 +    ap.add_argument("--experts-only", action="store_true", help="leave the dense matrices as they are")
++    ap.add_argument("--separate-gate-up", action="store_true", help="keep the experts' gate and up as two tensors instead of one ffn_gate_up_exps")
 +    ap.add_argument("--dry-run", action="store_true", help="check both models and print what would be written")
 +    args = ap.parse_args()
 +
@@ -432,13 +437,16 @@ index 000000000..1f1eba5eb
 +    experts = source.experts()
 +    by_name = {t["name"]: t for t in gguf.tensors}
 +
-+    convert = {}  # expert tensor name -> (layer, proj, k, n, rate, n_expert)
++    # the expert tensors written: name -> (layer, [proj...], k, n of each proj, rate, n_expert); the projs side by side
++    convert = {}
++    replaced = {}  # the GGUF's expert tensors they replace: name -> the written tensor's (name, index among its projs)
 +    for layer in sorted(experts):
 +        if args.layers is not None and layer >= args.layers:
 +            continue
 +        tensors = {part: by_name.get("blk.%d.ffn_%s_exps.weight" % (layer, part)) for part, _ in PARTS}
 +        if None in tensors.values():
 +            sys.exit("layer %d has no experts in %s" % (layer, args.gguf))
++        found = {}
 +        for part, proj in PARTS:
 +            k, n, n_expert = tensors[part]["ne"]
 +            if not shape_ok(k, n):
@@ -451,7 +459,17 @@ index 000000000..1f1eba5eb
 +                rates.add(check_module("layer %d expert %d %s" % (layer, e, proj), pieces, k, n))
 +            if len(rates) != 1:
 +                sys.exit("layer %d %s: its experts have different rates, a ggml tensor has one" % (layer, proj))
-+            convert[tensors[part]["name"]] = (layer, proj, k, n, rates.pop(), n_expert)
++            found[part] = (proj, k, n, rates.pop(), n_expert)
++        groups = [("gate",), ("up",), ("down",)] if args.separate_gate_up else [("gate", "up"), ("down",)]
++        for parts in groups:
++            shapes = {found[p][1:] for p in parts}  # the parts joined need one shape and rate
++            if len(shapes) != 1:
++                sys.exit("layer %d: %s have different shapes or rates, so they can't be one tensor (--separate-gate-up)" % (layer, " and ".join(parts)))
++            k, n, rate, n_expert = shapes.pop()
++            name = "blk.%d.ffn_%s_exps.weight" % (layer, "_".join(parts))
++            convert[name] = (layer, [found[p][0] for p in parts], k, n, rate, n_expert)
++            for i, p in enumerate(parts):
++                replaced[tensors[p]["name"]] = (name, i)
 +    if not convert:
 +        sys.exit("no experts in %s" % args.exl3)
 +
@@ -463,18 +481,19 @@ index 000000000..1f1eba5eb
 +    # the converted tensors of a layer next to each other, in the order the layers run; everything else as it was
 +    out = []
 +    for t in gguf.tensors:
-+        if t["name"] not in convert and t["name"] not in dense_by_name:
++        if t["name"] not in replaced and t["name"] not in dense_by_name:
 +            out.append(dict(t, src=t["at"]))
 +    layer_of = lambda name: int(name.split(".")[1]) if name.startswith("blk.") else 1 << 30
 +    for name in sorted(list(convert) + list(dense_by_name), key=lambda nm: (layer_of(nm), nm not in convert, nm)):
-+        t = by_name[name]
 +        if name in convert:
-+            _, _, k, n, rate, n_expert = convert[name]
-+            size = slice_bytes(k, n, rate) * n_expert
++            _, projs, k, n, rate, n_expert = convert[name]
++            ne = (k, n * len(projs), n_expert)
++            size = slice_bytes(k, n * len(projs), rate) * n_expert
 +        else:
 +            _, _, _, k, n, rate = dense_by_name[name]
++            ne = by_name[name]["ne"]
 +            size = slice_bytes(k, n, rate)
-+        out.append({"name": name, "ne": t["ne"], "type": TYPES[rate][0], "size": size, "src": None})
++        out.append({"name": name, "ne": ne, "type": TYPES[rate][0], "size": size, "src": None})
 +    at = 0
 +    for t in out:
 +        t["offs"] = at
@@ -495,7 +514,8 @@ index 000000000..1f1eba5eb
 +    for c in convert.values():
 +        counts[TYPES[c[4]][1]] = counts.get(TYPES[c[4]][1], 0) + 1
 +    down = sum(e["trellis"][2] + e["suh"][2] + e["svh"][2] for L in {c[0] for c in convert.values()} for e in experts[L].values())
-+    print("%d expert tensors -> %s; %.2f GB of experts to read" % (len(convert), ", ".join("%d %s" % (n, t) for t, n in counts.items()), down / 1e9))
++    print("%d expert tensors -> %s%s; %.2f GB of experts to read" % (len(convert), ", ".join("%d %s" % (n, t) for t, n in counts.items()),
++                                                                     "" if args.separate_gate_up else " (gate and up as one, ffn_gate_up_exps)", down / 1e9))
 +    if dense:
 +        counts = {}
 +        before = after = 0
@@ -515,7 +535,8 @@ index 000000000..1f1eba5eb
 +        return
 +
 +    part_path, state_path = args.out + ".part", args.out + ".part.json"
-+    key = {"header": len(header), "total": total, "exl3": args.exl3, "gguf_size": gguf.size, "layers": args.layers, "dense": sorted(dense_by_name)}
++    key = {"header": len(header), "total": total, "exl3": args.exl3, "gguf_size": gguf.size, "layers": args.layers, "dense": sorted(dense_by_name),
++           "experts": sorted(convert)}
 +    done = []
 +    if os.path.exists(part_path) and os.path.exists(state_path):
 +        with open(state_path) as f:
@@ -555,14 +576,20 @@ index 000000000..1f1eba5eb
 +        for i, layer in enumerate(layers):
 +            if layer in done:
 +                continue
-+            part_of = {proj: part for part, proj in PARTS}
++            # each matrix goes to its place in its tensor's slice of the expert: the trellis of a tensor's matrices
++            # side by side lies first, then their scales (matrix_slice), so a matrix is written in two pieces
++            where = {proj: (name, j) for name, c in convert.items() if c[0] == layer for j, proj in enumerate(c[1])}
 +            for batch in pieces_in_batches(source, experts[layer]):
 +                for (e, proj), (trellis, suh, svh) in batch.items():
-+                    name = "blk.%d.ffn_%s_exps.weight" % (layer, part_of[proj])
-+                    _, _, k, n, rate, _ = convert[name]
++                    name, part = where[proj]
++                    _, projs, k, n, rate, _ = convert[name]
 +                    data = matrix_slice([(trellis, suh, svh, n, None)], k, rate)
-+                    f.seek(places[name] + e * len(data))
-+                    f.write(data)
++                    trellis_bytes, scales_bytes = k * n // 16 * rate, n // CG * (k + CG) * 2
++                    at = places[name] + e * slice_bytes(k, n * len(projs), rate)
++                    f.seek(at + part * trellis_bytes)
++                    f.write(data[:trellis_bytes])
++                    f.seek(at + len(projs) * trellis_bytes + part * scales_bytes)
++                    f.write(data[trellis_bytes:trellis_bytes + scales_bytes])
 +            finish(layer)
 +            print("layer %d experts (%d of %d), %.0f s" % (layer, i + 1, len(layers), time.time() - start), flush=True)
 +        for i, (name, parts, in_perm, k, n, rate) in enumerate(dense):
@@ -956,10 +983,10 @@ index 47a65b528..94aa8d8be 100644
          case GGML_TYPE_Q4_K:
 diff --git a/ggml/src/ggml-exl3.h b/ggml/src/ggml-exl3.h
 new file mode 100644
-index 000000000..e6f3e4b45
+index 000000000..c8bda1391
 --- /dev/null
 +++ b/ggml/src/ggml-exl3.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,132 @@
 +// EXL3 weights in ggml: the stored form of a matrix and its decoding, shared by ggml-cpu (reference), the Hexagon
 +// backend and its NPU kernels, and the converter's check.
 +//
@@ -978,8 +1005,9 @@ index 000000000..e6f3e4b45
 +//   for each column group of 512 outputs: suh, fp16 [k]; svh, fp16 [512] in lane order (see exl3_lane_order)
 +//   zeros up to the slice's size
 +// Each column group has its own input scales, so that a weight llama.cpp fuses from several matrices
-+// (attn_qkv_gate = [qkv | z]) is one tensor: the groups of one matrix repeat its suh, and a kernel transforms its
-+// input again only where the suh change. The size in ggml's terms is blocks of 512 weights of 32 * rate_k2 + 4
++// (attn_qkv_gate = [qkv | z]; the experts' ffn_gate_up_exps = [gate | up], one read from storage instead of two) is
++// one tensor: the groups of one matrix repeat its suh, and a kernel transforms its input again only where the suh
++// change. The size in ggml's terms is blocks of 512 weights of 32 * rate_k2 + 4
 +// bytes; the 4 per block hold the scales (they fit when k >= 512) and make the slice of a 2048 x 512 expert a
 +// multiple of 4096 bytes, so that it is read with direct I/O into its place.
 +#ifndef GGML_EXL3_H
@@ -1765,19 +1793,22 @@ index 000000000..46d42da45
 +#endif // EXL3_KERNELS_H
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.c b/ggml/src/ggml-hexagon/htp/exl3-ops.c
 new file mode 100644
-index 000000000..c965b4cee
+index 000000000..9553b9b42
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-ops.c
-@@ -0,0 +1,892 @@
+@@ -0,0 +1,947 @@
 +// MUL_MAT_ID with EXL3 experts, and MUL_MAT with an EXL3 weight. The weights are used as they are stored
 +// (ggml-exl3.h): no repacking on the host.
 +//
 +// Experts with one token: each HVX thread takes whole (token, expert) pairs and decodes the matrix while it
-+// multiplies, with x' in int8. The weights stream through a small ring in VTCM.
++// multiplies, with x' in int8. The weights stream through a small ring in VTCM: the token's row, then for each column
++// group its scales and its blocks, so that a group with input scales of its own (a fused gate | up expert) gets its x'.
 +//
-+// Experts with more tokens: the matrix is decoded into HMX fp16 tiles once for up to 32 of them. Four jobs are under
-+// way at a time: the outputs of the one before last are transformed and written (HVX), the last one is multiplied
-+// (HMX), the next one's weights are decoded and its inputs transformed (HVX), and the one after's data are read (DMA).
++// Experts with more tokens: a round of the matrix's column groups (htp_exl3_vtcm.n_cg_round) is decoded into HMX fp16
++// tiles once for up to 32 of them. Four jobs are under way at a time: the outputs of the one before last are
++// transformed and written (HVX), the last one is multiplied (HMX), the next one's weights are decoded and its inputs
++// transformed (HVX), and the one after's data are read (DMA). Groups of a round with input scales of their own get
++// activation tiles of their own.
 +//
 +// A dense weight with one or two rows of input: the threads take (row, column group) units the same way as the
 +// tokens of experts, keeping x' between units of the same row. With more rows: a few column groups at a time are
@@ -1953,10 +1984,14 @@ index 000000000..c965b4cee
 +    }
 +}
 +
-+// rows t, t + 1 of the output tiles of n_groups column groups -> y[0], y[1] in lane order, transformed and scaled
-+static void exl3_hmx_out(struct exl3_scratch * s, uint32_t n_groups, bool two, uint32_t t, const HVX_Vector * out, const float * undo) {
-+    const HVX_Vector q1 = Q6_V_vsplat_R(exl3_f2i(undo[0])), q2 = Q6_V_vsplat_R(exl3_f2i(two ? undo[1] : 0.0f));
++// rows t, t + 1 of the output tiles of n_groups column groups -> y[0], y[1] in lane order, transformed and scaled.
++// Group g's rows went in under the input scales of activation region act_of[g] (NULL: one region for all), whose
++// factors for rows t, t + 1 are at undo + region * stride
++static void exl3_hmx_out(struct exl3_scratch * s, uint32_t n_groups, bool two, uint32_t t, const HVX_Vector * out, const float * undo,
++                         const uint8_t * act_of, uint32_t stride) {
 +    for (uint32_t g = 0; g < n_groups; ++g) {
++        const float *      u  = undo + (act_of ? act_of[g] : 0) * stride;
++        const HVX_Vector   q1 = Q6_V_vsplat_R(exl3_f2i(u[0])), q2 = Q6_V_vsplat_R(exl3_f2i(two ? u[1] : 0.0f));
 +        HVX_Vector *       y1 = s->y[0] + g * 16, * y2 = s->y[1] + g * 16;
 +        const HVX_Vector * sv = s->svh + g * 16;
 +        for (int c = 0; c < 16; ++c) {
@@ -1975,16 +2010,19 @@ index 000000000..c965b4cee
 +    }
 +}
 +
-+// out tiles = act tiles * weight tiles * 1/8, for one 32-row tile row and n_tiles output tiles of 32
-+static void exl3_hmx_multiply(const HVX_Vector * act, const HVX_Vector * weight, HVX_Vector * out, uint32_t k, uint32_t n_tiles, const uint8_t * scales) {
++// out tiles = act tiles * weight tiles * 1/8, for one 32-row tile row and n_tiles output tiles of 32. The 16 tiles of
++// column group g read the activation region act_of[g] (NULL: region 0), regions act_group bytes apart
++static void exl3_hmx_multiply(const HVX_Vector * act, size_t act_group, const uint8_t * act_of, const HVX_Vector * weight, HVX_Vector * out,
++                              uint32_t k, uint32_t n_tiles, const uint8_t * scales) {
 +    const uint32_t dot = k / 32;
 +    asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
 +    for (uint32_t c = 0; c < n_tiles; ++c) {
++        const HVX_Vector * a = act + (act_of ? (size_t) act_of[c / 16] * (act_group / 128) : 0);
 +        asm volatile(HMX_CLRACC_F16());
 +        for (uint32_t d = 0; d < dot; d += 32) {
 +            const uint32_t cnt   = hex_smin(dot - d, 32);
 +            const uint32_t range = 2048u * cnt - 1;
-+            asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(act + d * 16), "r"(weight + (c * dot + d) * 16));
++            asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(a + d * 16), "r"(weight + (c * dot + d) * 16));
 +        }
 +        asm volatile(HMX_STORE_AFTER_F16("%0", "%1") : : "r"(out + c * 16), "r"(0) : "memory");
 +    }
@@ -1995,9 +2033,13 @@ index 000000000..c965b4cee
 +
 +struct exl3_job {
 +    bool     valid, unpack;
-+    uint32_t seq, expert, first, n_rows;  // rows [first, first + n_rows) of the expert's list
++    uint32_t seq, expert;
++    uint32_t cg0, n_round;                // the expert's column groups [cg0, cg0 + n_round)
++    uint32_t first, n_rows;               // rows [first, first + n_rows) of the expert's list
 +    uint32_t wbuf;
++    uint8_t  act_of[HTP_EXL3_ID_MAX_ROUND];  // the activation region of each group of the round, set when it is prepared
 +};
++_Static_assert(HTP_EXL3_ID_MAX_ROUND * 16 <= EXL3_MAX_NV, "a round's groups must fit svh and y");
 +
 +struct exl3_op {
 +    struct htp_ops_context *        octx;
@@ -2013,10 +2055,11 @@ index 000000000..c965b4cee
 +    size_t                          sb;                // bytes of one group's scales
 +    size_t                          scales_offs;       // of group 0's, in a slice
 +    size_t                          x_bytes, y_bytes;  // of one row in DDR
++    size_t                          g_bytes;           // of one column group of a row of dst
 +    const struct htp_exl3_unit *    units;
 +    uint32_t                        n_units;
 +    struct exl3_job                 job[4];            // out, HMX, prepare, read
-+    float                           undo[4][HTP_EXL3_BATCH];  // by job, written for one while another's are read
++    float                           undo[4][HTP_EXL3_ID_MAX_ROUND][HTP_EXL3_BATCH];  // by job and activation region, written for one job while another's are read
 +};
 +
 +static inline struct exl3_scratch * exl3_scratch_of(uint8_t * vtcm, size_t scratch, unsigned int i) {
@@ -2034,7 +2077,7 @@ index 000000000..c965b4cee
 +
 +// ---- one token an expert ----
 +
-+// what a thread reads for its units, in the order it needs it: the scales, x, the blocks of weights
++// what a thread reads for its units, in the order it needs it: x, then for each column group its scales and its blocks
 +struct exl3_src {
 +    const struct exl3_op * op;
 +    dma_queue *            q;
@@ -2051,11 +2094,14 @@ index 000000000..c965b4cee
 +    const struct htp_exl3_unit * u    = &op->units[s->first + s->pushed / s->per * s->step];
 +    const dma_addr_t             to   = EXL3_PTR(s->ring + (size_t) (s->pushed % HTP_EXL3_RING) * op->at.block);
 +    if (item == 0) {
-+        exl3_dma(s->q, to, exl3_slice_addr(op, u->expert) + op->scales_offs, op->at.scales);
-+    } else if (item == 1) {
 +        exl3_dma(s->q, to, exl3_x_addr(op, u->id, u->row), op->x_bytes);
 +    } else {
-+        exl3_dma(s->q, to, exl3_slice_addr(op, u->expert) + (dma_addr_t) (item - 2) * op->at.block, op->at.block);
++        const uint32_t cg = (item - 1) / (1 + op->per_cg), j = (item - 1) % (1 + op->per_cg);
++        if (j == 0) {
++            exl3_dma(s->q, to, exl3_slice_addr(op, u->expert) + op->scales_offs + (dma_addr_t) cg * op->sb, op->sb);
++        } else {
++            exl3_dma(s->q, to, exl3_slice_addr(op, u->expert) + (dma_addr_t) (cg * op->per_cg + j - 1) * op->at.block, op->at.block);
++        }
 +    }
 +    s->pushed++;
 +}
@@ -2083,7 +2129,7 @@ index 000000000..c965b4cee
 +    exl3_had_init(&s->had);
 +
 +    struct exl3_src src = { op, th->dma_q, op->vtcm + op->at.ring + (size_t) ith * HTP_EXL3_RING * op->at.block, ith, nth,
-+                            2 + (uint32_t) op->at.n_blocks, 0, 0, 0 };
++                            1 + op->n_cg * (1 + op->per_cg), 0, 0, 0 };
 +    const uint32_t mine = (op->n_units - ith + nth - 1) / nth;
 +    src.total = mine * src.per;
 +    for (int i = 0; i < HTP_EXL3_RING - 1; ++i) {
@@ -2093,16 +2139,15 @@ index 000000000..c965b4cee
 +    for (uint32_t m = 0; m < mine; ++m) {
 +        const struct htp_exl3_unit * u = &op->units[ith + m * nth];
 +        htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_COMP, u->expert);
-+        const uint8_t * sc = exl3_src_next(&src);
-+        for (uint32_t cg = 0; cg < op->n_cg; ++cg) {
-+            exl3_scales(sc + cg * op->sb + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh + cg * 16);
-+        }
 +        exl3_read_row(op->act->type, op->k, exl3_src_next(&src), s->x[0]);
-+        exl3_make_x(s, op->k, sc, xrep);
-+
-+        // an expert is one matrix, so its groups share their suh (ggml-exl3.h); only the dense paths look at each
-+        // group's. The scales item sc is recycled with the ring once the blocks stream, so nothing reads it past here.
 +        for (uint32_t cg = 0; cg < op->n_cg; ++cg) {
++            // the group's scales item is recycled with the ring once its blocks stream: what they say is taken now.
++            // x' holds from one group to the next while the suh are the same (one matrix's are; a fused one's differ)
++            const uint8_t * sc = exl3_src_next(&src);
++            if (cg == 0 || !exl3_same((const HVX_Vector *) sc, s->suh_raw, op->k / 64)) {
++                exl3_make_x(s, op->k, sc, xrep);
++            }
++            exl3_scales(sc + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh + cg * 16);
 +            exl3_decode_group(s, xrep, &op->kern, op->k, op->per_cg, exl3_src_next, &src, s->svh + cg * 16, s->y[0] + cg * 16);
 +        }
 +        // the row written for the unit before has left y[1]: the items of this one were read after it
@@ -2119,12 +2164,23 @@ index 000000000..c965b4cee
 +    return op->map->matrix_rows + (size_t) j->expert * op->map->mapping_stride + j->first;
 +}
 +
++// the activation region of each group of the job's round: a group with the input scales of the one before shares its
++// region, one with its own (a fused gate | up expert) opens region g. From the slice's scales sc, the same on every thread
++static void exl3_act_of(const struct exl3_op * op, const uint8_t * sc, const struct exl3_job * j, uint8_t * act_of) {
++    act_of[0] = 0;
++    for (uint32_t g = 1; g < j->n_round; ++g) {
++        const HVX_Vector * a = (const HVX_Vector *) (sc + (size_t) (j->cg0 + g) * op->sb);
++        const HVX_Vector * b = (const HVX_Vector *) (sc + (size_t) (j->cg0 + act_of[g - 1]) * op->sb);
++        act_of[g] = exl3_same(a, b, op->k / 64) ? act_of[g - 1] : (uint8_t) g;
++    }
++}
++
 +static void exl3_hmx_worker(const htp_thread_t * th, void * data) {
 +    const struct exl3_op *  op = (const struct exl3_op *) data;
 +    const struct exl3_job * j  = &op->job[1];
 +    htp_trace_event_start(th->trace, HTP_TRACE_EVT_HMX_COMP, j->expert);
-+    exl3_hmx_multiply((const HVX_Vector *) (op->vtcm + op->at.act[j->seq & 1]), (const HVX_Vector *) (op->vtcm + op->at.weight[j->wbuf]),
-+                      (HVX_Vector *) (op->vtcm + op->at.out[j->seq & 1]), op->k, op->n / 32, op->vtcm + op->at.hmx_scales);
++    exl3_hmx_multiply((const HVX_Vector *) (op->vtcm + op->at.act[j->seq & 1]), op->at.act_group, j->act_of, (const HVX_Vector *) (op->vtcm + op->at.weight[j->wbuf]),
++                      (HVX_Vector *) (op->vtcm + op->at.out[j->seq & 1]), op->k, j->n_round * 16, op->vtcm + op->at.hmx_scales);
 +    htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HMX_COMP, j->expert);
 +}
 +
@@ -2140,13 +2196,15 @@ index 000000000..c965b4cee
 +        dma_queue_pop(q);
 +    }
 +    if (p->valid) {
-+        const uint8_t * raw = op->vtcm + op->at.raw[p->wbuf];
-+        const uint8_t * sc  = op->vtcm + op->at.scale[p->seq & 3];
-+        const uint8_t * xs  = op->vtcm + op->at.x[p->seq & 1];
-+        HVX_Vector *    wt  = (HVX_Vector *) (op->vtcm + op->at.weight[p->wbuf]);
++        const uint8_t * raw     = op->vtcm + op->at.raw[p->wbuf];
++        const uint8_t * sc      = op->vtcm + op->at.scale[p->seq & 3];
++        const uint8_t * xs      = op->vtcm + op->at.x[p->seq & 1];
++        HVX_Vector *    wt      = (HVX_Vector *) (op->vtcm + op->at.weight[p->wbuf]);
++        const uint32_t  n_block = p->n_round * op->per_cg;
++        uint8_t         act_of[HTP_EXL3_ID_MAX_ROUND];
 +        htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_W_PREP, p->expert);
 +        if (p->unpack) {
-+            for (uint32_t b = ith; b < op->at.n_blocks; b += nth) {
++            for (uint32_t b = ith; b < n_block; b += nth) {
 +                dma_queue_pop(q);
 +                op->kern.hmx((const HVX_Vector *) (raw + (size_t) b * op->at.block), (int) (b % op->per_cg) * EXL3_BLOCK_ROWS, EXL3_BLOCK_ROWS,
 +                             (int) op->tiles_k / 2, wt + (size_t) (b / op->per_cg) * 16 * (op->tiles_k / 2) * 16);
@@ -2154,37 +2212,51 @@ index 000000000..c965b4cee
 +        }
 +        htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_W_PREP, p->expert);
 +        htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_A_PREP, p->expert);
-+        if (ith * 2 < p->n_rows) {
-+            exl3_scales(sc, op->k, EXL3_HAD_SCALE, s->suh);  // the groups of one matrix share their suh
++        exl3_act_of(op, sc, p, act_of);  // every thread's own copy now; the job keeps thread 0's for the HMX and output steps
++        if (ith == 0) {
++            memcpy(op->job[2].act_of, act_of, sizeof(act_of));
 +        }
-+        for (uint32_t t = ith * 2; t < p->n_rows; t += nth * 2) {
-+            const bool two = t + 1 < p->n_rows;
-+            dma_queue_pop(q);
-+            exl3_read_row(op->act->type, op->k, xs + (size_t) t * op->k * 4, s->x[0]);
-+            if (two) {
-+                dma_queue_pop(q);
-+                exl3_read_row(op->act->type, op->k, xs + (size_t) (t + 1) * op->k * 4, s->x[1]);
++        for (uint32_t g = 0; g < p->n_round; ++g) {  // a region per distinct suh; region 0 is always group 0's
++            if (act_of[g] != g) {
++                continue;
 +            }
-+            exl3_hmx_in(s, op->k, two, t, (HVX_Vector *) (op->vtcm + op->at.act[p->seq & 1]), &op->undo[p->seq & 3][t]);
++            if (ith * 2 < p->n_rows) {
++                exl3_scales(sc + (size_t) (p->cg0 + g) * op->sb, op->k, EXL3_HAD_SCALE, s->suh);
++            }
++            for (uint32_t t = ith * 2; t < p->n_rows; t += nth * 2) {
++                const bool two = t + 1 < p->n_rows;
++                if (g == 0) {  // the rows' transfers, once
++                    dma_queue_pop(q);
++                    if (two) {
++                        dma_queue_pop(q);
++                    }
++                }
++                exl3_read_row(op->act->type, op->k, xs + (size_t) t * op->k * 4, s->x[0]);
++                if (two) {
++                    exl3_read_row(op->act->type, op->k, xs + (size_t) (t + 1) * op->k * 4, s->x[1]);
++                }
++                exl3_hmx_in(s, op->k, two, t, (HVX_Vector *) (op->vtcm + op->at.act[p->seq & 1] + (size_t) g * op->at.act_group), &op->undo[p->seq & 3][g][t]);
++            }
 +        }
 +        htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_A_PREP, p->expert);
 +    }
 +    if (o->valid) {
 +        const struct mmid_row_mapping * rows = exl3_rows(op, o);
 +        const uint8_t *                 sc   = op->vtcm + op->at.scale[o->seq & 3];
++        const size_t                    rb   = (size_t) o->n_round * op->g_bytes;  // the round's part of a row of y
 +        htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_O_PROC, o->expert);
 +        if (ith * 2 < o->n_rows) {
-+            for (uint32_t cg = 0; cg < op->n_cg; ++cg) {
-+                exl3_scales(sc + cg * op->sb + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh + cg * 16);
++            for (uint32_t g = 0; g < o->n_round; ++g) {
++                exl3_scales(sc + (size_t) (o->cg0 + g) * op->sb + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh + g * 16);
 +            }
 +        }
 +        for (uint32_t t = ith * 2; t < o->n_rows; t += nth * 2) {
 +            const uint32_t n_rows = t + 1 < o->n_rows ? 2 : 1;
-+            exl3_hmx_out(s, op->n_cg, n_rows == 2, t, (const HVX_Vector *) (op->vtcm + op->at.out[o->seq & 1]), &op->undo[o->seq & 3][t]);
++            exl3_hmx_out(s, o->n_round, n_rows == 2, t, (const HVX_Vector *) (op->vtcm + op->at.out[o->seq & 1]), &op->undo[o->seq & 3][0][t], o->act_of, HTP_EXL3_BATCH);
 +            for (uint32_t i = 0; i < n_rows; ++i) {
-+                uint8_t * y = op->vtcm + op->at.y + (size_t) (t + i) * op->n * 4;
-+                exl3_write_groups(op->dst->type, s->y[i], op->n_cg, (HVX_Vector *) y);
-+                exl3_dma(q, exl3_y_addr(op, rows[t + i].i1, rows[t + i].i2), EXL3_PTR(y), op->y_bytes);
++                uint8_t * y = op->vtcm + op->at.y + (size_t) (t + i) * op->at.n_cg_round * op->g_bytes;
++                exl3_write_groups(op->dst->type, s->y[i], o->n_round, (HVX_Vector *) y);
++                exl3_dma(q, exl3_y_addr(op, rows[t + i].i1, rows[t + i].i2) + (dma_addr_t) o->cg0 * op->g_bytes, EXL3_PTR(y), rb);
 +                s->n_out++;
 +            }
 +        }
@@ -2200,9 +2272,10 @@ index 000000000..c965b4cee
 +            dma_queue_pop(q);
 +        }
 +        if (r->unpack) {
-+            for (uint32_t b = ith; b < op->at.n_blocks; b += nth) {
++            const uint32_t n_block = r->n_round * op->per_cg;
++            for (uint32_t b = ith; b < n_block; b += nth) {
 +                exl3_dma(q, EXL3_PTR(op->vtcm + op->at.raw[r->wbuf] + (size_t) b * op->at.block),
-+                         exl3_slice_addr(op, r->expert) + (dma_addr_t) b * op->at.block, op->at.block);
++                         exl3_slice_addr(op, r->expert) + (dma_addr_t) (r->cg0 * op->per_cg + b) * op->at.block, op->at.block);
 +            }
 +        }
 +        for (uint32_t t = ith * 2; t < r->n_rows; t += nth * 2) {
@@ -2224,7 +2297,8 @@ index 000000000..c965b4cee
 +static void exl3_batches(struct exl3_op * op, uint32_t n_as) {
 +    struct htp_context * ctx = op->octx->ctx;
 +    const uint32_t       nth = op->octx->n_hvx;
-+    uint32_t             expert = 0, first = 0, seq = 0, wbuf = 1;
++    const uint32_t       n_r = op->at.n_cg_round;
++    uint32_t             expert = 0, cg0 = 0, first = 0, seq = 0, wbuf = 1;
 +
 +    hmx_init_column_scales(op->vtcm + op->at.hmx_scales, Q6_V_vsplat_R(EXL3_HMX_OUT_SCALE));
 +    work_queue_run(ctx->hvx_queue, exl3_init_thread, op->vtcm + op->at.scratch, nth);
@@ -2232,20 +2306,28 @@ index 000000000..c965b4cee
 +
 +    for (;;) {
 +        struct exl3_job next = { 0 };
++        // jobs: expert by expert, round of column groups by round, 32 rows at a time
 +        while (expert < n_as && (op->map->matrix_row_counts[expert] < 2 || first >= op->map->matrix_row_counts[expert])) {
-+            expert++;
++            if (op->map->matrix_row_counts[expert] >= 2 && cg0 + n_r < op->n_cg) {
++                cg0 += n_r;
++            } else {
++                expert++;
++                cg0 = 0;
++            }
 +            first = 0;
 +        }
 +        if (expert < n_as) {
-+            next.valid  = true;
-+            next.unpack = first == 0;
-+            next.seq    = seq++;
-+            next.expert = expert;
-+            next.first  = first;
-+            next.n_rows = hex_smin(op->map->matrix_row_counts[expert] - first, HTP_EXL3_BATCH);
-+            wbuf       ^= next.unpack;
-+            next.wbuf   = wbuf;
-+            first      += next.n_rows;
++            next.valid   = true;
++            next.unpack  = first == 0;
++            next.seq     = seq++;
++            next.expert  = expert;
++            next.cg0     = cg0;
++            next.n_round = hex_smin(n_r, op->n_cg - cg0);
++            next.first   = first;
++            next.n_rows  = hex_smin(op->map->matrix_row_counts[expert] - first, HTP_EXL3_BATCH);
++            wbuf        ^= next.unpack;
++            next.wbuf    = wbuf;
++            first       += next.n_rows;
 +        }
 +        op->job[0] = op->job[1];
 +        op->job[1] = op->job[2];
@@ -2285,12 +2367,13 @@ index 000000000..c965b4cee
 +    op.scales_offs = exl3_suh_offs(op.k, op.n, k2, 0);
 +    op.x_bytes     = (size_t) op.k * (op.act->type == HTP_TYPE_F16 ? 2 : 4);
 +    op.y_bytes     = (size_t) op.n * (op.dst->type == HTP_TYPE_F16 ? 2 : 4);
++    op.g_bytes     = (size_t) 512 * (op.dst->type == HTP_TYPE_F16 ? 2 : 4);
 +    op.kern        = exl3_kernels_for(k2);
 +    if (!k2 || !exl3_shape_ok(op.k, op.n) || op.n > HTP_EXL3_ID_MAX_N || op.kern.one == NULL) {
 +        return HTP_STATUS_INVAL_PARAMS;
 +    }
 +    op.at   = htp_exl3_vtcm_layout(op.k, op.n, k2, n_as > n_ids ? n_as : n_ids, kparams->n_hvx, kparams->n_hmx);
-+    if (op.at.scales > op.at.block || op.x_bytes > op.at.block) {  // the items of the token path share the ring's slots
++    if (op.sb > op.at.block || op.x_bytes > op.at.block) {  // the items of the token path share the ring's slots
 +        return HTP_STATUS_INVAL_PARAMS;
 +    }
 +    op.vtcm = octx->ctx->vtcm_base;
@@ -2529,7 +2612,7 @@ index 000000000..c965b4cee
 +static void exl3_dense_hmx_worker(const htp_thread_t * th, void * data) {
 +    const struct exl3_dense * op = (const struct exl3_dense *) data;
 +    htp_trace_event_start(th->trace, HTP_TRACE_EVT_HMX_COMP, op->row0);
-+    exl3_hmx_multiply((const HVX_Vector *) (op->vtcm + op->at.act), (const HVX_Vector *) (op->vtcm + op->at.weight),
++    exl3_hmx_multiply((const HVX_Vector *) (op->vtcm + op->at.act), 0, NULL, (const HVX_Vector *) (op->vtcm + op->at.weight),
 +                      (HVX_Vector *) (op->vtcm + op->at.out), op->k, op->n_round * 16, op->vtcm + op->at.hmx_scales);
 +    htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HMX_COMP, op->row0);
 +}
@@ -2559,7 +2642,7 @@ index 000000000..c965b4cee
 +        for (; s->n_out > last; --s->n_out) {
 +            dma_queue_pop(q);
 +        }
-+        exl3_hmx_out(s, op->n_round, n_rows == 2, t, out, &op->undo[t]);
++        exl3_hmx_out(s, op->n_round, n_rows == 2, t, out, &op->undo[t], NULL, 0);
 +        last = 0;
 +        for (uint32_t i = 0; i < n_rows; ++i) {
 +            HVX_Vector * y = s->xrep + (size_t) slot * EXL3_MAX_KV + (size_t) i * (EXL3_MAX_KV / 2);
@@ -2663,10 +2746,10 @@ index 000000000..c965b4cee
 +#endif
 diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.h b/ggml/src/ggml-hexagon/htp/exl3-ops.h
 new file mode 100644
-index 000000000..f85845e19
+index 000000000..d1add39ee
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/exl3-ops.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,146 @@
 +#ifndef HTP_EXL3_OPS_H
 +#define HTP_EXL3_OPS_H
 +
@@ -2682,6 +2765,8 @@ index 000000000..f85845e19
 +#define HTP_EXL3_BATCH         32    // rows of one HMX job
 +#define HTP_EXL3_SCRATCH_VECS  1216  // a thread's working memory, checked against struct exl3_scratch
 +#define HTP_EXL3_ID_MAX_N      2048  // outputs of an expert: the token path holds a whole row of y
++#define HTP_EXL3_ID_ROUND_BYTES (2u << 20)  // HMX tiles of an expert's column groups decoded together (a round), at most
++#define HTP_EXL3_ID_MAX_ROUND  4     // groups a round can have: HTP_EXL3_ID_ROUND_BYTES / (EXL3_MIN_K * 512 * 2)
 +#define HTP_EXL3_DENSE_TOKENS  2     // rows up to which a dense weight is decoded per row on HVX; more go through HMX
 +#define HTP_EXL3_DENSE_MAX_CG  4     // column groups decoded together for HMX
 +
@@ -2700,41 +2785,51 @@ index 000000000..f85845e19
 +}
 +
 +// ---- MUL_MAT_ID ----
-+// offsets from the start of VTCM. Tokens and batches run one after the other and share the space behind the scratch
++// offsets from the start of VTCM. Tokens and batches run one after the other and share the space behind the scratch.
++// Batches take an expert's column groups a round at a time (n_cg_round of them, HTP_EXL3_ID_ROUND_BYTES of tiles at
++// most): a 2048 x 512 matrix is one round, a 512 x 2048 one too, a fused 2048 x 1024 (gate | up) two.
 +struct htp_exl3_vtcm {
-+    size_t block;       // bytes of one block of weights: 8 rows of 32 tiles
-+    size_t n_blocks;    // of a matrix
-+    size_t scales;      // bytes of a matrix's scales: n_cg * (k + 512) * 2
-+    size_t scratch;     // [threads]
-+    size_t units;       // [experts], those of the token path
++    size_t   block;       // bytes of one block of weights: 8 rows of 32 tiles
++    size_t   n_blocks;    // of a matrix
++    size_t   scales;      // bytes of a matrix's scales: n_cg * (k + 512) * 2
++    uint32_t n_cg_round;  // column groups of a round
++    size_t   act_group;   // bytes of 32 tokens in HMX tiles under one group's input scales
++    size_t   scratch;     // [threads]
++    size_t   units;       // [experts], those of the token path
 +    // tokens
-+    size_t ring;        // [threads][HTP_EXL3_RING] blocks
++    size_t   ring;        // [threads][HTP_EXL3_RING] blocks
 +    // batches, everything in turns of two but y and the scales
-+    size_t weight[2];   // the matrix in HMX tiles
-+    size_t act[2];      // 32 tokens in HMX tiles
-+    size_t out[2];
-+    size_t raw[2];      // the matrix as stored
-+    size_t x[2];        // 32 tokens as they come
-+    size_t y;
-+    size_t scale[4];
-+    size_t hmx_scales;
-+    size_t size;
++    size_t   weight[2];   // a round in HMX tiles
++    size_t   act[2];      // 32 tokens in HMX tiles, [n_cg_round] (groups with the same input scales share one)
++    size_t   out[2];
++    size_t   raw[2];      // a round as stored
++    size_t   x[2];        // 32 tokens as they come
++    size_t   y;
++    size_t   scale[4];
++    size_t   hmx_scales;
++    size_t   size;
 +};
 +
 +static inline struct htp_exl3_vtcm htp_exl3_vtcm_layout(uint32_t k, uint32_t n, int rate_k2, uint32_t n_as, uint32_t n_threads, int batches) {
 +    struct htp_exl3_vtcm v;
 +    size_t at = 0, tokens, common;
 +    memset(&v, 0, sizeof(v));
-+    v.block    = (size_t) 8 * 32 * 16 * rate_k2;
-+    v.n_blocks = (size_t) (k / 128) * (n / 512);
-+    v.scales   = (size_t) (n / 512) * exl3_scales_bytes(k);
++    v.block      = (size_t) 8 * 32 * 16 * rate_k2;
++    v.n_blocks   = (size_t) (k / 128) * (n / 512);
++    v.scales     = (size_t) (n / 512) * exl3_scales_bytes(k);
++    v.n_cg_round = HTP_EXL3_ID_ROUND_BYTES / ((size_t) k * 512 * 2);
++    if (v.n_cg_round < 1) v.n_cg_round = 1;
++    if (v.n_cg_round > n / 512) v.n_cg_round = n / 512;
++    if (v.n_cg_round > HTP_EXL3_ID_MAX_ROUND) v.n_cg_round = HTP_EXL3_ID_MAX_ROUND;
++    v.act_group  = (size_t) k * HTP_EXL3_BATCH * 2;
 +    if (batches) {
-+        for (int i = 0; i < 2; ++i) v.weight[i] = htp_exl3_take(&at, (size_t) k * n * 2, 2048);
-+        for (int i = 0; i < 2; ++i) v.act[i]    = htp_exl3_take(&at, (size_t) k * HTP_EXL3_BATCH * 2, (size_t) k * HTP_EXL3_BATCH * 2);
-+        for (int i = 0; i < 2; ++i) v.out[i]    = htp_exl3_take(&at, (size_t) n * HTP_EXL3_BATCH * 2, 2048);
-+        for (int i = 0; i < 2; ++i) v.raw[i]    = htp_exl3_take(&at, v.block * v.n_blocks, 128);
++        const size_t n_r = (size_t) 512 * v.n_cg_round;
++        for (int i = 0; i < 2; ++i) v.weight[i] = htp_exl3_take(&at, (size_t) k * n_r * 2, 2048);
++        for (int i = 0; i < 2; ++i) v.act[i]    = htp_exl3_take(&at, v.act_group * v.n_cg_round, v.act_group);
++        for (int i = 0; i < 2; ++i) v.out[i]    = htp_exl3_take(&at, n_r * HTP_EXL3_BATCH * 2, 2048);
++        for (int i = 0; i < 2; ++i) v.raw[i]    = htp_exl3_take(&at, v.block * (k / 128) * v.n_cg_round, 128);
 +        for (int i = 0; i < 2; ++i) v.x[i]      = htp_exl3_take(&at, (size_t) k * HTP_EXL3_BATCH * 4, 128);
-+        v.y          = htp_exl3_take(&at, (size_t) n * HTP_EXL3_BATCH * 4, 128);
++        v.y          = htp_exl3_take(&at, n_r * HTP_EXL3_BATCH * 4, 128);
 +        for (int i = 0; i < 4; ++i) v.scale[i]  = htp_exl3_take(&at, v.scales, 128);
 +        v.hmx_scales = htp_exl3_take(&at, 256, 256);
 +    }
@@ -3173,13 +3268,14 @@ index 000000000..0a30dae3f
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/tools/exl3-check/exl3-check.cpp b/tools/exl3-check/exl3-check.cpp
 new file mode 100644
-index 000000000..890f018be
+index 000000000..4320bc560
 --- /dev/null
 +++ b/tools/exl3-check/exl3-check.cpp
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,558 @@
 +// Runs the EXL3 weights of a GGUF (convert_exl3_weights.py) on a device and on the CPU, whose plain loops are the
 +// reference, and compares: a layer's experts (the single matrices, and the whole expert step: gate, up, SiLU, down),
-+// or dense weights.
++// or dense weights. The experts' gate and up may be one tensor, ffn_gate_up_exps = [gate | up]: then the first test
++// is that one matmul, and the plain model's gate and up are put side by side to compare with it.
 +//
 +//   llama-exl3-check -m model.gguf [-l layer] [-e experts] [-t tokens,...] [-d device] [-r repeats] [-x reference]
 +//                    [-w name|dense] [-p plain.gguf]
@@ -3298,15 +3394,23 @@ index 000000000..890f018be
 +
 +enum test_kind { TEST_GATE, TEST_DOWN, TEST_FFN };
 +
++// w: gate, up, down; or gate_up (= [gate | up]), nothing, down. With gate_up_out, TEST_GATE of separate weights
++// gives [gate | up] too, as the fused tensor's does
++static bool fused(const weights (&w)[3]) {
++    return w[1].type == GGML_TYPE_COUNT;
++}
++
 +static result run_experts(ggml_backend_t backend, const weights (&w)[3], int n_expert, test_kind kind, int n_used, int n_tok,
-+        const std::vector<float> & x, const std::vector<int32_t> & ids, int repeats) {
++        const std::vector<float> & x, const std::vector<int32_t> & ids, int repeats, bool gate_up_out = false) {
 +    result res;
 +    ggml_init_params p = { ggml_tensor_overhead()*32 + ggml_graph_overhead(), nullptr, true };
 +    ggml_context_ptr cw(ggml_init(p)), ci(ggml_init(p)), cg(ggml_init(p));
 +
-+    ggml_tensor * tw[3];
++    ggml_tensor * tw[3] = { nullptr, nullptr, nullptr };
 +    for (int i = 0; i < 3; ++i) {
-+        tw[i] = ggml_new_tensor_3d(cw.get(), w[i].type, w[i].k, w[i].n, n_expert);
++        if (w[i].type != GGML_TYPE_COUNT) {
++            tw[i] = ggml_new_tensor_3d(cw.get(), w[i].type, w[i].k, w[i].n, n_expert);
++        }
 +    }
 +    ggml_backend_buffer_ptr bw(ggml_backend_alloc_ctx_tensors(cw.get(), backend));
 +    if (!bw) {
@@ -3315,7 +3419,9 @@ index 000000000..890f018be
 +    }
 +    ggml_backend_buffer_set_usage(bw.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 +    for (int i = 0; i < 3; ++i) {
-+        ggml_backend_tensor_set(tw[i], w[i].data.data(), 0, ggml_nbytes(tw[i]));
++        if (tw[i]) {
++            ggml_backend_tensor_set(tw[i], w[i].data.data(), 0, ggml_nbytes(tw[i]));
++        }
 +    }
 +
 +    const ggml_tensor * first = tw[kind == TEST_DOWN ? 2 : 0];
@@ -3328,12 +3434,27 @@ index 000000000..890f018be
 +
 +    ggml_cgraph * gf = ggml_new_graph(cg.get());
 +    ggml_tensor * out;
-+    if (kind == TEST_FFN) {
-+        ggml_tensor * up   = ggml_mul_mat_id(cg.get(), tw[1], tx, ti);
-+        ggml_tensor * gate = ggml_mul_mat_id(cg.get(), tw[0], tx, ti);
-+        out = ggml_mul_mat_id(cg.get(), tw[2], ggml_mul(cg.get(), up, ggml_silu(cg.get(), gate)), ti);
++    if (kind == TEST_DOWN) {
++        out = ggml_mul_mat_id(cg.get(), tw[2], tx, ti);
++    } else if (fused(w)) {
++        ggml_tensor * gate_up = ggml_mul_mat_id(cg.get(), tw[0], tx, ti);  // [2 n_ff, n_used, n_tok]
++        if (kind == TEST_GATE) {
++            out = gate_up;
++        } else {  // split as llama.cpp does (llama-graph.cpp): views of the halves
++            const int64_t n_ff = gate_up->ne[0]/2;
++            ggml_tensor * gate = ggml_view_3d(cg.get(), gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
++            ggml_tensor * up   = ggml_view_3d(cg.get(), gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff*gate_up->nb[0]);
++            out = ggml_mul_mat_id(cg.get(), tw[2], ggml_mul(cg.get(), ggml_silu(cg.get(), gate), up), ti);
++        }
 +    } else {
-+        out = ggml_mul_mat_id(cg.get(), tw[kind == TEST_DOWN ? 2 : 0], tx, ti);
++        ggml_tensor * gate = ggml_mul_mat_id(cg.get(), tw[0], tx, ti);
++        if (kind == TEST_GATE && !gate_up_out) {
++            out = gate;
++        } else {
++            ggml_tensor * up = ggml_mul_mat_id(cg.get(), tw[1], tx, ti);
++            out = kind == TEST_GATE ? ggml_concat(cg.get(), gate, up, 0)
++                                    : ggml_mul_mat_id(cg.get(), tw[2], ggml_mul(cg.get(), up, ggml_silu(cg.get(), gate)), ti);
++        }
 +    }
 +    ggml_build_forward_expand(gf, out);
 +    ggml_gallocr_ptr alloc;
@@ -3578,8 +3699,21 @@ index 000000000..890f018be
 +    // ---- the experts of one layer ----
 +    weights w[3];
 +    const char * names[3] = { "gate", "up", "down" };
++    const std::string blk = "blk." + std::to_string(layer) + ".ffn_";
++    {
++        ggml_context * meta = nullptr;
++        gguf_context_ptr g(gguf_init_from_file(path.c_str(), { true, &meta }));
++        ggml_context_ptr cm(meta);
++        if (g && gguf_find_tensor(g.get(), (blk + "gate_up_exps.weight").c_str()) >= 0) {
++            names[0] = "gate_up";
++            names[1] = nullptr;
++        }
++    }
 +    for (int i = 0; i < 3; ++i) {
-+        const std::string name = "blk." + std::to_string(layer) + ".ffn_" + names[i] + "_exps.weight";
++        if (!names[i]) {
++            continue;
++        }
++        const std::string name = blk + names[i] + "_exps.weight";
 +        if (!read_tensor(path.c_str(), name, w[i], n_expert) || !is_exl3(w[i].type)) {
 +            fprintf(stderr, "%s is not an EXL3 tensor of %s\n", name.c_str(), path.c_str());
 +            return 1;
@@ -3587,10 +3721,17 @@ index 000000000..890f018be
 +        n_expert = std::min<int>(n_expert, (int) w[i].n_slice);
 +    }
 +    for (int i = 0; i < 3; ++i) {
-+        w[i].data.resize(ggml_row_size(w[i].type, w[i].k) * w[i].n * n_expert);
++        if (names[i]) {
++            w[i].data.resize(ggml_row_size(w[i].type, w[i].k) * w[i].n * n_expert);
++        }
 +    }
 +    const int64_t k_in = w[0].k, k_ff = w[2].k;  // the model's width and the experts' inner width
-+    printf("%s layer %d, %d experts of %" PRId64 " x %" PRId64 ", %s\n", path.c_str(), layer, n_expert, k_in, k_ff, ggml_type_name(w[0].type));
++    if (fused(w) && w[0].n != 2*k_ff) {
++        fprintf(stderr, "%sgate_up_exps.weight is %" PRId64 " wide, not twice the down's %" PRId64 "\n", blk.c_str(), w[0].n, k_ff);
++        return 1;
++    }
++    printf("%s layer %d, %d experts of %" PRId64 " x %" PRId64 ", %s%s\n", path.c_str(), layer, n_expert, k_in, k_ff, ggml_type_name(w[0].type),
++           fused(w) ? ", gate and up as one tensor" : "");
 +
 +    const int n_used = std::min(8, n_expert);
 +
@@ -3623,11 +3764,13 @@ index 000000000..890f018be
 +        }
 +    }
 +
-+    weights pw[3];
++    weights pw[3];  // the plain model's, always gate, up, down
 +    if (!plain.empty()) {
++        const char * plain_names[3] = { "gate", "up", "down" };
 +        for (int i = 0; i < 3; ++i) {
-+            const std::string name = "blk." + std::to_string(layer) + ".ffn_" + names[i] + "_exps.weight";
-+            if (!read_tensor(plain.c_str(), name, pw[i], n_expert) || pw[i].k != w[i].k || pw[i].n != w[i].n || pw[i].n_slice < n_expert) {
++            const std::string name = blk + plain_names[i] + "_exps.weight";
++            const weights & of = w[i == 1 && fused(w) ? 0 : i];
++            if (!read_tensor(plain.c_str(), name, pw[i], n_expert) || pw[i].k != of.k || pw[i].n * (i < 2 && fused(w) ? 2 : 1) != of.n || pw[i].n_slice < n_expert) {
 +                fprintf(stderr, "%s has no matching %s\n", plain.c_str(), name.c_str());
 +                return 1;
 +            }
@@ -3637,7 +3780,7 @@ index 000000000..890f018be
 +
 +    for (const int n_tok : tokens) {
 +        for (const test_kind kind : { TEST_GATE, TEST_DOWN, TEST_FFN }) {
-+            const int64_t k = kind == TEST_DOWN ? k_ff : k_in, n = kind == TEST_GATE ? k_ff : k_in;
++            const int64_t k = kind == TEST_DOWN ? k_ff : k_in, n = kind == TEST_GATE ? w[0].n : k_in;
 +            std::vector<int32_t> ids;
 +            std::vector<int32_t> order(n_expert);
 +            for (int i = 0; i < n_expert; ++i) {
@@ -3656,13 +3799,13 @@ index 000000000..890f018be
 +            std::vector<float> x((size_t) k*(kind == TEST_DOWN ? n_used : 1)*n_tok);
 +            random_rows(rng, x, k);
 +            const result a = run_experts(cpu.get(), w, n_expert, kind, n_used, n_tok, x, ids, 1);
-+            const char * what = kind == TEST_GATE ? "gate" : kind == TEST_DOWN ? "down" : "experts";
++            const char * what = kind == TEST_GATE ? (fused(w) ? "gate_up" : "gate") : kind == TEST_DOWN ? "down" : "experts";
 +            if (!a.ok) {
 +                bad++;
 +                continue;
 +            }
 +            if (!plain.empty() && n_tok == tokens[0]) {
-+                const result b = run_experts(cpu.get(), pw, n_expert, kind, n_used, n_tok, x, ids, 1);
++                const result b = run_experts(cpu.get(), pw, n_expert, kind, n_used, n_tok, x, ids, 1, fused(w));
 +                if (b.ok) {
 +                    compare(a.y, b.y, n, &all, &worst);
 +                }
