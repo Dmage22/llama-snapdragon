@@ -146,3 +146,9 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     `-w <name>` or `-w dense` on its dense matrices; `-x` against ExLlamaV3's outputs (`tests/exl3/mkref.py` writes
     them); `-p plain.gguf` against the same tensor of a plain quantization of the model (or of the same EXL3 weights
     converted with `--separate-gate-up`, which a fused model must match exactly).
+  - Converter options `--exl3-dense` (a second ExLlamaV3 source for the attention/SSM and shared-expert matrices,
+    with the experts and head staying from `--exl3`, so a model can mix rates per matrix) and `--exl3-embeddings`
+    (the token embeddings written in ExLlamaV3's own row format instead of a GGUF type: the source's trellis bytes
+    verbatim as the new type `GGML_TYPE_EXL3_ROW6` — one 256-wide group per block, fp16 scale + 96 ring words —
+    CPU-only, `GGML_OP_GET_ROWS` only, the Hexagon whitelist rejects it; the shared ±1 signs ride along as a
+    separate F32 `token_embd.signs` tensor that the model graph applies after every GET_ROWS).
