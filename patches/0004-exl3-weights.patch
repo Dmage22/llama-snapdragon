@@ -1,9 +1,9 @@
 diff --git a/convert_exl3_weights.py b/convert_exl3_weights.py
 new file mode 100644
-index 000000000..77ba90d71
+index 000000000..21e685ffc
 --- /dev/null
 +++ b/convert_exl3_weights.py
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,618 @@
 +#!/usr/bin/env python3
 +"""Puts the EXL3 weights of an ExLlamaV3 model into a GGUF of the same model.
 +
@@ -499,7 +499,15 @@ index 000000000..77ba90d71
 +        t["offs"] = at
 +        at += pad(t["size"], ALIGN)
 +
-+    kv = list(gguf.kv)
++    # the metadata as it was, but a split's tensor count follows the tensors joined (gate and up into one)
++    kv = []
++    delta = len(out) - len(gguf.tensors)
++    for raw in gguf.kv:
++        n = struct.unpack_from("<Q", raw)[0]
++        key, kind = raw[8:8 + n].decode("utf-8"), struct.unpack_from("<I", raw, 8 + n)[0]
++        if key == "split.tensors.count" and delta and kind in GGUF_INTS:
++            raw = gguf_string(key) + struct.pack("<I", kind) + struct.pack(GGUF_INTS[kind], gguf.values[key] + delta)
++        kv.append(raw)
 +    kv.append(gguf_string("general.alignment") + struct.pack("<II", GGUF_U32, ALIGN))
 +    if not os.path.isdir(args.exl3):
 +        kv.append(gguf_string("quantize.exl3.source") + struct.pack("<I", GGUF_STRING) + gguf_string(args.exl3))
