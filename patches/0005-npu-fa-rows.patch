@@ -1,0 +1,668 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 1e3f68008..ff8525ae3 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -138,6 +138,7 @@ int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (def
+ int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
+ int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+ int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
++int    opt_fa_rows       = 0; // 1 = flash attention takes K/V row lists (src[5]); default off until the kernels are proven
+ int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+ int    opt_gdn_select    = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+ int    opt_ssm_select    = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+@@ -3996,6 +3997,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
+     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
+     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
++    const char * str_fa_rows   = getenv("GGML_HEXAGON_FA_ROWS");
+     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
+     const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
+     const char * str_ssm_select = getenv("GGML_HEXAGON_SSM_SELECT");
+@@ -4071,6 +4073,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
++    opt_fa_rows   = str_fa_rows   ? atoi(str_fa_rows)                    : opt_fa_rows;
+     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
+     opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
+     opt_ssm_select    = str_ssm_select    ? atoi(str_ssm_select)          : opt_ssm_select;
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index 7e1c78d38..c8aabd131 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -27,6 +27,7 @@ extern int    opt_mm_select;
+ extern int    opt_mm_fwht;
+ extern int    opt_fa_select;
+ extern int    opt_fa_split;
++extern int    opt_fa_rows;
+ extern int    opt_li_select;
+ extern int    opt_gdn_select;
+ extern int    opt_ssm_select;
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 2d2bc7051..f93d2284d 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -335,8 +335,16 @@ static bool htp_kparams_solve_flash_attn(
+         return false;
+     }
+ 
+-    // K/V row lists and dense (non-indexed) bias are not supported
+-    if (op->src[5] != nullptr || (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))) {
++    // dense (non-indexed) bias is not supported; K/V row lists (src[5]) behind GGML_HEXAGON_FA_ROWS
++    const struct ggml_tensor * kv_rows = op->src[5];
++    if (kv_rows && (opt_fa_rows < 1 || kv_rows->type != GGML_TYPE_I32)) {
++        return false;
++    }
++    // the indexed bias's index rows are per cache position; no graph combines them with row lists
++    if (kv_rows && ggml_flash_attn_ext_has_bias(op)) {
++        return false;
++    }
++    if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
+         return false;
+     }
+ 
+@@ -349,6 +357,10 @@ static bool htp_kparams_solve_flash_attn(
+     const struct ggml_tensor * sinks = op->src[4];
+     const struct ggml_tensor * dst   = op;
+ 
++    // with row lists the iteration runs over the list entries, not the cache cells: the mask
++    // columns and the gathered K/V rows both follow kv_rows[i, i3] (padding is -1, masked -inf)
++    const uint32_t n_iter = kv_rows ? (uint32_t) kv_rows->ne[0] : (uint32_t) k->ne[1];
++
+     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
+         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
+         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
+@@ -386,7 +398,6 @@ static bool htp_kparams_solve_flash_attn(
+     const uint32_t neq0 = q->ne[0];
+     const uint32_t neq1 = q->ne[1];
+     const uint32_t neq2 = q->ne[2];
+-    const uint32_t nek1 = k->ne[1];
+     const uint32_t nev0 = v->ne[0];
+ 
+     const uint32_t DK = neq0;
+@@ -410,6 +421,9 @@ static bool htp_kparams_solve_flash_attn(
+     kparams->max_bias      = max_bias;
+     kparams->logit_softcap = logit_softcap;
+     kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
++    if (kv_rows) {
++        kparams->flags |= HTP_FA_FLAG_KV_ROWS;
++    }
+     kparams->G             = G;
+     kparams->n_bins        = n_bins;
+     if (has_bias) {
+@@ -461,9 +475,9 @@ static bool htp_kparams_solve_flash_attn(
+         lp.n_bins         = n_bins;
+         lp.bias_es        = bias_f32 ? 4 : 2;
+ 
+-        if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
+-            (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
+-            const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
++        if (hmx_fa_find_chunk_size(&lp, neq1, n_iter, vtcm_size, fa_team_size) == 0 &&
++            (n_iter + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
++            const uint32_t n_kv_blocks = (n_iter + lp.Bc - 1) / lp.Bc;
+             kparams->kernel_type = lp.kernel_type;
+             if (logit_softcap == 0.0f) {
+                 kparams->scale         = scale * (float) M_LOG2E;
+@@ -497,7 +511,7 @@ static bool htp_kparams_solve_flash_attn(
+         }
+     }
+ 
+-    const uint32_t n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
++    const uint32_t n_kv_blocks = (n_iter + 64 - 1) / 64;
+     if (n_kv_blocks > FA_MAX_KV_BLOCKS || n_head > 512) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index 711fce035..460aaa2a8 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -152,6 +152,9 @@ struct hmx_fa_context {
+     const struct htp_tensor *      sinks;  // attention sinks (src[4]), NULL if absent
+     const struct htp_tensor *      k;
+     const struct htp_tensor *      v;
++    const struct htp_tensor *      kv_rows;  // K/V row lists (src[5]), NULL when attending the cache directly
++    uint32_t     rows_list_len;  // kv_rows->ne[0]: the entries the iteration runs over
++    uint32_t     rows_i3;        // the q slice whose list is walked (one list per slice; the mask may broadcast over slices)
+     bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
+     bool         is_w8a8;
+     uint32_t     n_hvx;
+@@ -1585,6 +1588,83 @@ static inline void fa_hvx_qk_sfm_group(
+     }
+ }
+ 
++// Push one tensor's gathered rows for a rows-mode block: scan the block's list entries, zero the
++// padding slots (their mask is -inf, but stale VTCM f16 could hold NaN patterns that would poison
++// the dot before the mask lands), and DMA each run of adjacent cache rows (the picks come in runs
++// of kpool = 4) into the tile at the entries' list positions. A zero-size sentinel whose dst is
++// the tile base follows: fa_pop_tile pops the runs up to it and hands back the tile base, as it
++// does for the contiguous path's single descriptor.
++// One descriptor per run replaces one per block, so the ring's depth is checked first: when the
++// runs would not fit, the rows are copied in place instead (the issue thread waits, the result is
++// the same) and only the sentinel is queued. A full ring would otherwise copy synchronously and,
++// at its last slot, drop the transfer.
++// The list is read with scalar loads, so its cache lines are dropped first (see fa_rows_list).
++static inline void fa_push_rows_tile(dma_queue * dma_q, const struct htp_tensor * t, uint8_t * tile,
++                                     size_t row_padded, size_t row_real, uint32_t ik2,
++                                     const int32_t * list, uint32_t rows) {
++    if (rows) {
++        hex_l2flush((void *) list, (size_t) rows * sizeof(int32_t));
++    }
++    uint32_t runs = 0;
++    for (uint32_t i = 0; i < rows; ++i) {
++        runs += list[i] >= 0 && (i == 0 || list[i - 1] < 0 || list[i - 1] != list[i] - 1);
++    }
++    const bool direct = (size_t) runs + 2 > (size_t) dma_queue_capacity(dma_q) - dma_queue_depth(dma_q);
++
++    uint32_t i = 0;
++    while (i < rows) {
++        const int32_t r = list[i];
++        uint32_t j = i + 1;
++        if (r < 0) {
++            while (j < rows && list[j] < 0) {
++                ++j;
++            }
++            hvx_splat_u8_u(tile + (size_t) i * row_padded, 0, (uint32_t) ((j - i) * row_padded));  // the slot need not be vector-aligned
++        } else {
++            while (j < rows && list[j] == list[j - 1] + 1) {
++                ++j;
++            }
++            const dma_addr_t src = t->data + (dma_addr_t) r * t->nb[1] + (dma_addr_t) ik2 * t->nb[2];
++            if (direct) {
++                const uint8_t * p = (const uint8_t *) (uintptr_t) src;  // not extended: op_flash_attn_ext checks
++                for (uint32_t e = i; e < j; ++e, p += t->nb[1]) {
++                    hex_l2flush((void *) p, row_real);
++                    memcpy(tile + (size_t) e * row_padded, p, row_real);
++                }
++            } else {
++                dma_queue_push(dma_q, dma_make_data(tile + (size_t) i * row_padded, src),
++                               row_padded, t->nb[1], row_real, j - i);
++            }
++        }
++        i = j;
++    }
++    dma_queue_push(dma_q, dma_make_data(tile, tile), 0, 0, 0, 0);
++}
++
++// The list entries of one (block, q slice). The list is a CPU op's output that the scheduler
++// copies into an HTP buffer for every graph, like the mask, and the kernels read it with scalar
++// loads - so the lines are dropped first, as htp_tensor_read and htp_fence_read do before they
++// load host-written memory: the NPU's caches keep what the last graph read of this buffer, and
++// nothing else invalidates it. Without that a graph could attend to the previous token's rows.
++// One list per q slice (kv_rows->ne[1] is q->ne[3]); the mask may broadcast over slices, so its
++// stream index is not the list's.
++static inline const int32_t * fa_rows_list(const struct htp_tensor * kv_rows, uint32_t i3, uint32_t start) {
++    return (const int32_t *) (uintptr_t) (kv_rows->data + (dma_addr_t) i3 * kv_rows->nb[1] + (dma_addr_t) start * sizeof(int32_t));
++}
++
++// Pop a K/V tile. With row lists the runs queued ahead of the block's sentinel are popped with it:
++// the sentinel is the one descriptor whose source is its destination (a zero-size marker on the
++// tile), while every real transfer goes between DDR and VTCM, so the contiguous path's single
++// descriptor ends the loop at once and both paths hand back the tile base.
++static inline void * fa_pop_tile(dma_queue * dma_q) {
++    dma_data d;
++    do {
++        d = dma_queue_pop(dma_q);
++    } while (d.src != d.dst);
++    return (void *) d.dst;
++}
++
++
+ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl(
+         const htp_thread_t *        th,
+         unsigned int                nth,
+@@ -1604,7 +1684,10 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+     const uint32_t neq2 = q->ne[2];
+ 
+     const uint32_t nek0 = k->ne[0];
+-    const uint32_t nek1 = k->ne[1];
++    const struct htp_tensor * kv_rows_t = (octx->src[5] && octx->src[5]->data) ? octx->src[5] : NULL;
++
++    // with K/V row lists the iteration runs over the list entries, not the cache cells
++    const uint32_t nek1 = kv_rows_t ? kv_rows_t->ne[0] : k->ne[1];
+ 
+     const uint32_t nev0 = v->ne[0];
+ 
+@@ -1717,6 +1800,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+             }
+         }
+ 
++        // this stream's list slice: the entries the blocks index into (one list per stream,
++        // shared by the group's q rows; mask columns align with the entries)
++        const int32_t * rows_list_base = kv_rows_t ?
++            fa_rows_list(kv_rows_t, iq3, 0) : NULL;  // one list per q slice
++
+         // all rows of a group share the token (G_local > 1 only when neq1 == 1)
+         const dma_addr_t ip_base = bias_mode ? bias_indices->data + (iq3 * neq1 + iq1) * bias_indices->nb[1] : 0;
+ 
+@@ -1767,12 +1855,20 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+             // K
+             const dma_addr_t k_src = k->data + ic_start*nbk1 + ik2*nbk2 + ik3*nbk3;
+             uint8_t * k_dst = spad_k + (step % 2) * factx->size_k_block;
++            if (kv_rows_t) {
++                fa_push_rows_tile(dma_q, k, k_dst, factx->size_k_row_padded, size_k_row, ik2, rows_list_base + ic_start, current_block_size);
++            } else {
+             dma_queue_push(dma_q, dma_make_data(k_dst, k_src), factx->size_k_row_padded, nbk1, size_k_row, current_block_size);
++            }
+ 
+             // V
+             const dma_addr_t v_src = v->data + ic_start*nbv1 + iv2*nbv2 + iv3*nbv3;
+             uint8_t * v_dst = spad_v + (step % 2) * factx->size_v_block;
++            if (kv_rows_t) {
++                fa_push_rows_tile(dma_q, v, v_dst, factx->size_v_row_padded, size_v_row, iv2, rows_list_base + ic_start, current_block_size);
++            } else {
+             dma_queue_push(dma_q, dma_make_data(v_dst, v_src), factx->size_v_row_padded, nbv1, size_v_row, current_block_size);
++            }
+ 
+             // Mask
+             if (mask) {
+@@ -1805,8 +1901,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+             const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
+ 
+             // Wait for DMA
+-            uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst; // K
+-            uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst; // V
++            uint8_t * k_base = fa_pop_tile(dma_q); // K
++            uint8_t * v_base = fa_pop_tile(dma_q); // V
+             __fp16  * m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
+             const uint8_t * i_base = bias_mode ? (const uint8_t *) dma_queue_pop(dma_q).dst : NULL; // bins
+ 
+@@ -1826,7 +1922,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+                 const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
+ 
+                 const dma_addr_t k_src = k->data + next_ic_start*nbk1 + ik2*nbk2 + ik3*nbk3;
++                if (kv_rows_t) {
++                    fa_push_rows_tile(dma_q, k, k_base, factx->size_k_row_padded, size_k_row, ik2, rows_list_base + next_ic_start, next_block_size);
++                } else {
+                 dma_queue_push(dma_q, dma_make_data(k_base, k_src), factx->size_k_row_padded, nbk1, size_k_row, next_block_size);
++                }
+             }
+ 
+             if (factx->v_prep_fn) {
+@@ -1847,7 +1947,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+ 
+                 // V
+                 const dma_addr_t v_src = v->data + next_ic_start*nbv1 + iv2*nbv2 + iv3*nbv3;
++                if (kv_rows_t) {
++                    fa_push_rows_tile(dma_q, v, v_base, factx->size_v_row_padded, size_v_row, iv2, rows_list_base + next_ic_start, next_block_size);
++                } else {
+                 dma_queue_push(dma_q, dma_make_data(v_base, v_src), factx->size_v_row_padded, nbv1, size_v_row, next_block_size);
++                }
+ 
+                 // Mask
+                 if (mask) {
+@@ -1959,7 +2063,12 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+ 
+     const uint32_t DK   = k->ne[0];
+     const uint32_t DV   = v->ne[0];
+-    const uint32_t nek1 = k->ne[1];
++    const struct htp_tensor * kv_rows_t = (octx->src[5] && octx->src[5]->data) ? octx->src[5] : NULL;
++
++    // with K/V row lists the iteration runs over the list entries, not the cache cells; split-kv is decode
++    // only (one token, mask row 0), so the list is stream 0's
++    const int32_t * rows_list_base = kv_rows_t ? fa_rows_list(kv_rows_t, 0, 0) : NULL;
++    const uint32_t nek1 = kv_rows_t ? kv_rows_t->ne[0] : k->ne[1];
+ 
+     const uint32_t nbq1 = q->nb[1];
+     const uint32_t nbq2 = q->nb[2];
+@@ -2039,11 +2148,19 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+ 
+         const dma_addr_t k_src = k->data + ic_start * nbk1 + kv_head * nbk2;
+         uint8_t *        k_dst = spad_k + (p & 1) * factx->size_k_block;
++        if (kv_rows_t) {
++            fa_push_rows_tile(dma_q, k, k_dst, factx->size_k_row_padded, size_k_row, kv_head, rows_list_base + ic_start, current_block_size);
++        } else {
+         dma_queue_push(dma_q, dma_make_data(k_dst, k_src), factx->size_k_row_padded, nbk1, size_k_row, current_block_size);
++        }
+ 
+         const dma_addr_t v_src = v->data + ic_start * nbv1 + kv_head * nbv2;
+         uint8_t *        v_dst = spad_v + (p & 1) * factx->size_v_block;
++        if (kv_rows_t) {
++            fa_push_rows_tile(dma_q, v, v_dst, factx->size_v_row_padded, size_v_row, kv_head, rows_list_base + ic_start, current_block_size);
++        } else {
+         dma_queue_push(dma_q, dma_make_data(v_dst, v_src), factx->size_v_row_padded, nbv1, size_v_row, current_block_size);
++        }
+ 
+         if (mask) {
+             const dma_addr_t m_src = mp_base + ic_start * sizeof(__fp16);
+@@ -2072,8 +2189,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+         const uint32_t ic_start           = ib * FLASH_ATTN_BLOCK_SIZE;
+         const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
+ 
+-        uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst;
+-        uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst;
++        uint8_t * k_base = fa_pop_tile(dma_q);
++        uint8_t * v_base = fa_pop_tile(dma_q);
+         __fp16 *  m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL;
+         const uint8_t * i_base = bias_mode ? (const uint8_t *) dma_queue_pop(dma_q).dst : NULL;
+ 
+@@ -2092,7 +2209,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+             const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
+ 
+             const dma_addr_t k_src = k->data + next_ic_start * nbk1 + kv_head * nbk2;
++            if (kv_rows_t) {
++                fa_push_rows_tile(dma_q, k, k_base, factx->size_k_row_padded, size_k_row, kv_head, rows_list_base + next_ic_start, next_block_size);
++            } else {
+             dma_queue_push(dma_q, dma_make_data(k_base, k_src), factx->size_k_row_padded, nbk1, size_k_row, next_block_size);
++            }
+         }
+ 
+         if (factx->v_prep_fn) {
+@@ -2111,7 +2232,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+             const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
+ 
+             const dma_addr_t v_src = v->data + next_ic_start * nbv1 + kv_head * nbv2;
++            if (kv_rows_t) {
++                fa_push_rows_tile(dma_q, v, v_base, factx->size_v_row_padded, size_v_row, kv_head, rows_list_base + next_ic_start, next_block_size);
++            } else {
+             dma_queue_push(dma_q, dma_make_data(v_base, v_src), factx->size_v_row_padded, nbv1, size_v_row, next_block_size);
++            }
+ 
+             if (mask) {
+                 const dma_addr_t m_src = mp_base + next_ic_start * sizeof(__fp16);
+@@ -5284,11 +5409,17 @@ static inline void fa_push_kv_head_init(
+             fa_push_bias_tab_dma(dma_q, factx, q_start, kv_head, n_rows_q);
+         }
+ 
++        if (factx->kv_rows) {
++            const int32_t * list = fa_rows_list(factx->kv_rows, factx->rows_i3, b0_start);
++            fa_push_rows_tile(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[0], size_k_row_padded, size_k_row, kv_head, list, b0_rows);
++            fa_push_rows_tile(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[0], size_v_row_padded, size_v_row, kv_head, list, b0_rows);
++        } else {
+         const dma_addr_t k_src = k->data + b0_start * k->nb[1] + kv_head * k->nb[2] + ik3 * k->nb[3];
+         dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[0], k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
+ 
+         const dma_addr_t v_src = v->data + b0_start * v->nb[1] + kv_head * v->nb[2] + iv3 * v->nb[3];
+         dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[0], v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
++        }
+ 
+         if (factx->pipeline && mask) {
+             if (__builtin_expect(factx->mask_broadcast, true)) {
+@@ -5310,10 +5441,16 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor
+                                      size_t m_line_bytes, size_t n_rows_q, size_t nek1, size_t prefetch_buf, struct hmx_fa_context * factx) {
+     const uint32_t  prefetch_start = b * Bc;
+     const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
++    if (factx->kv_rows) {
++        const int32_t * list = fa_rows_list(factx->kv_rows, factx->rows_i3, prefetch_start);
++        fa_push_rows_tile(dma_q, k, (uint8_t *) factx->vtcm_k_fp16[prefetch_buf], size_k_row_padded, size_k_row, ik2, list, prefetch_rows);
++        fa_push_rows_tile(dma_q, v, (uint8_t *) factx->vtcm_v_fp16[prefetch_buf], size_v_row_padded, size_v_row, iv2, list, prefetch_rows);
++    } else {
+     const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+     dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
+     const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+     dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row, prefetch_rows);
++    }
+ 
+     if (mask) {
+         if (__builtin_expect(factx->mask_broadcast, true)) {
+@@ -5352,7 +5489,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     const uint32_t neq2 = q->ne[2];  // n_heads
+     const uint32_t neq3 = q->ne[3];  // n_seqs
+ 
+-    const uint32_t nek1 = k->ne[1];  // kv_len
++    // with K/V row lists the iteration runs over the list entries, not the cache cells
++    const struct htp_tensor * kv_rows_t = (octx->src[5] && octx->src[5]->data) ? octx->src[5] : NULL;
++    const uint32_t nek1 = kv_rows_t ? (uint32_t) kv_rows_t->ne[0] : k->ne[1];  // kv_len / list length
+ 
+     const uint32_t nev0 = v->ne[0];  // head_dim (DV)
+ 
+@@ -5377,6 +5516,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     factx.sinks          = octx->src[4];  // NULL if this op has no attention sinks
+     factx.k              = k;
+     factx.v              = v;
++    factx.kv_rows        = kv_rows_t;
++    factx.rows_list_len  = nek1;
+     factx.n_hvx          = kparams->n_hvx;
+     factx.DK             = DK;
+     factx.DV             = DV;
+@@ -5635,6 +5776,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     // ======== Main loop ========
+     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
+         const uint32_t im3 = mask ? fastmodulo(ib3, mask->ne[3], &factx.src3_div3) : 0;
++        factx.rows_i3 = ib3;
+         factx.bias_t0 = ib3 * neq1;
+         for (uint32_t q_start = q_start_min; q_start < q_start_max; q_start += Br) {
+             const uint32_t n_rows_q       = hex_smin(Br, neq1 - q_start);
+@@ -5723,7 +5865,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                     }
+ 
+                     // Prep and start QK-dot(0)
+-                    void * curr_k0 = (void *) dma_queue_pop(dma_q).dst;
++                    void * curr_k0 = fa_pop_tile(dma_q);
+                     fa_phase_k_interleave(&factx, b0_rows, k_src_stride, curr_k0, b0_start, 0);
+ 
+                     if (factx.is_w8a8) {
+@@ -5755,7 +5897,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+ 
+                         // ---- 1. Pop and run V-prep for current block ----
+-                        void * curr_v = (void *) dma_queue_pop(dma_q).dst;
++                        void * curr_v = fa_pop_tile(dma_q);
+                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[buf_idx], n_tiles_per_bc, kv_start, buf_idx);
+ 
+                         // ---- 2. Pop and run mask-prep for current block ----
+@@ -5813,7 +5955,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                             const uint32_t next_rows  = hex_smin(Bc, nek1 - next_start);
+                             const size_t   next_buf   = 1 - buf_idx;
+ 
+-                            void * next_k = (void *) dma_queue_pop(dma_q).dst;
++                            void * next_k = fa_pop_tile(dma_q);
+                             fa_phase_k_interleave(&factx, next_rows, k_src_stride, next_k, next_start, next_buf);
+ 
+                             if (factx.is_w8a8) {
+@@ -5963,7 +6105,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         }
+ 
+                         // Wait for current K DMA and interleave
+-                        void * curr_k = (void *) dma_queue_pop(dma_q).dst;
++                        void * curr_k = fa_pop_tile(dma_q);
+                         fa_phase_k_interleave(&factx, kv_rows, k_src_stride, curr_k, kv_start, 0);
+ 
+                         if (factx.is_w8a8) {
+@@ -5993,7 +6135,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         }
+ 
+                         // Wait for current V DMA and interleave
+-                        void * curr_v = (void *) dma_queue_pop(dma_q).dst;
++                        void * curr_v = fa_pop_tile(dma_q);
+                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[0], n_tiles_per_bc, kv_start, 0);
+ 
+                         // ---- Phase 3: softmax + build_D ----
+@@ -6117,6 +6259,13 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+         return HTP_STATUS_INVAL_PARAMS;
+     }
+ 
++    // row lists: the list and, in the ring-full fallback, the K/V rows are read with scalar loads, which reach
++    // 32-bit addresses only; only weight buffers are mapped above (DMA64), so this holds - checked, not assumed
++    if (octx->src[5] && octx->src[5]->data &&
++        (htp_tensor_is_extended(octx->src[5]) || htp_tensor_is_extended(k) || htp_tensor_is_extended(v))) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
+     if (kparams->kernel_type == HTP_FA_KERNEL_HMX_F16 || kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8) {
+         return hmx_flash_attn_ext(octx);
+     }
+@@ -6283,7 +6432,9 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+ 
+     if (has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
+         factx.n_active_blocks = fa_scan_active_blocks(
+-            octx->ctx->dma[0], octx->ctx->hvx_queue, octx->ctx->n_hvx, mask, 0, 1, 1, 1, 0, 0, k->ne[1], FLASH_ATTN_BLOCK_SIZE,
++            octx->ctx->dma[0], octx->ctx->hvx_queue, octx->ctx->n_hvx, mask, 0, 1, 1, 1, 0, 0,
++            (octx->src[5] && octx->src[5]->data) ? octx->src[5]->ne[0] : k->ne[1],  // the list length with K/V rows
++            FLASH_ATTN_BLOCK_SIZE,
+             factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks, NULL, NULL);
+         factx.shared_active_blocks = true;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+index c57b66232..4d9e0c320 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+@@ -47,6 +47,7 @@ enum htp_fa_flags {
+     HTP_FA_FLAG_PIPELINE     = (1u << 3), // pipelined HMX execution
+     HTP_FA_FLAG_INDEXED_BIAS = (1u << 4), // indexed bias (src[6] table, src[7] I32 indices): score += mask + table[bins[ic, t], head, t]
+     HTP_FA_FLAG_BIAS_F32     = (1u << 5), // indexed-bias table is F32 (otherwise F16)
++    HTP_FA_FLAG_KV_ROWS      = (1u << 6), // K/V row lists (src[5]): mask column i of slice i3 reads cache row kv_rows[i, i3]
+ };
+ 
+ // Indexed-bias table dtype as seen by the kernels
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8829a2799..b622c9976 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11192,6 +11192,125 @@ struct test_flash_attn_ext : public test_case {
+     }
+ };
+ 
++// K/V row lists (ggml_flash_attn_ext_rows): the mask columns follow a list of cache rows for each q
++// slice, as the k-pool indexers build it - picks of kpool adjacent cells, some scattered tail cells,
++// padding (-1, masked -inf) - and an entry can be live for one q row of a slice and masked for
++// another. A backend gathers the listed rows; the reference walks the same list.
++struct test_flash_attn_ext_rows : public test_case {
++    const int64_t hsk;
++    const int64_t hsv;
++    const int64_t nh;     // q heads
++    const int64_t nkvh;   // kv heads
++    const int64_t kv;     // cells in the cache
++    const int64_t nb;     // q rows per slice
++    const int64_t ns;     // q slices, one list each
++    const int64_t n_res;  // list length, in entries
++    const int64_t kpool;  // cells per pick
++
++    const ggml_type type_KV;
++    const uint32_t  seed;   // the lists drawn: same-shape cases back to back differ only in it
++
++    std::string vars() override {
++        return VARS_TO_STR11(hsk, hsv, nh, nkvh, kv, nb, ns, n_res, kpool, type_KV, seed);
++    }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    uint64_t op_flops(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return 2 * nh * ns * nb * (hsk + hsv) * n_res;
++    }
++
++    test_flash_attn_ext_rows(int64_t hsk, int64_t hsv, int64_t nh, int64_t nkvh, int64_t kv, int64_t nb, int64_t ns, int64_t n_res, int64_t kpool,
++                             ggml_type type_KV = GGML_TYPE_F16, uint32_t seed = 0)
++        : hsk(hsk), hsv(hsv), nh(nh), nkvh(nkvh), kv(kv), nb(nb), ns(ns), n_res(n_res), kpool(kpool), type_KV(type_KV), seed(seed) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, ns);
++        ggml_set_name(q, "q");
++        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hsk, kv, nkvh, 1);
++        ggml_set_name(k, "k");
++        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hsv, kv, nkvh, 1);
++        ggml_set_name(v, "v");
++        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_res, nb, 1, ns);
++        ggml_set_name(m, "m");
++        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_res, ns);
++        ggml_set_name(r, "r");
++
++        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
++        ggml_prec_set_acc(out, GGML_PREC_F32);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0) {
++                init_tensor_uniform(t);
++            }
++        }
++
++        ggml_tensor * m = ggml_get_tensor(ctx, "m");
++        ggml_tensor * r = ggml_get_tensor(ctx, "r");
++
++        std::vector<int32_t> rows(n_res * ns, -1);
++        std::vector<ggml_fp16_t> mask(n_res * nb * ns, ggml_fp32_to_fp16(-INFINITY));
++
++        uint32_t rng = 0x12345678u + 0x9E3779B9u * seed;
++        auto next = [&rng]() {
++            rng = rng * 1664525u + 1013904223u;
++            return rng >> 8;
++        };
++
++        const int64_t n_blocks = kv / kpool;
++        const int64_t n_picks  = (n_res * 3 / 4) / kpool;  // three quarters of the list are picks
++        const int64_t n_tail   = std::min(kpool - 1, n_res - n_picks * kpool);
++
++        for (int64_t s = 0; s < ns; ++s) {
++            // the picks: whole blocks of the cache in a shuffled order
++            std::vector<int64_t> blocks(n_blocks);
++            for (int64_t b = 0; b < n_blocks; ++b) {
++                blocks[b] = b;
++            }
++            for (int64_t i = 0; i < n_picks; ++i) {
++                const int64_t j = i + next() % (n_blocks - i);
++                std::swap(blocks[i], blocks[j]);
++            }
++            int64_t e = 0;
++            for (int64_t p = 0; p < n_picks; ++p) {
++                for (int64_t c = 0; c < kpool; ++c) {
++                    rows[s * n_res + e++] = int32_t(blocks[p] * kpool + c);
++                }
++            }
++            // the tail: single cells here and there
++            for (int64_t t = 0; t < n_tail; ++t) {
++                rows[s * n_res + e++] = int32_t(next() % kv);
++            }
++
++            // each q row sees most of the live entries, a different most
++            for (int64_t q = 0; q < nb; ++q) {
++                bool any = false;
++                for (int64_t i = 0; i < n_res; ++i) {
++                    const bool live = rows[s * n_res + i] >= 0 && next() % 5 != 0;
++                    if (live) {
++                        any = true;
++                        mask[(s * nb + q) * n_res + i] = ggml_fp32_to_fp16(0.0f);
++                    }
++                }
++                if (!any) {
++                    mask[(s * nb + q) * n_res] = ggml_fp32_to_fp16(0.0f);
++                }
++            }
++        }
++
++        ggml_backend_tensor_set(r, rows.data(), 0, rows.size() * sizeof(int32_t));
++        ggml_backend_tensor_set(m, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
++    }
++};
++
+ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
+     const int64_t n_swa;
+     const int64_t pos_shift;
+@@ -16322,6 +16441,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // K/V row lists, the shapes the k-pool indexers give (Qwen4: head 256, 16 q heads on 2 kv heads, picks of 4 cells,
++    // a 2,048-cell budget padded to 2,304 entries a token, 8 tokens a list in prompts)
++    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 2304, 4, type_KV));      // decode
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 1024, 1, 2, 512, 4, type_KV));       // two one-token lists
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 8192, 8, 2, 2 * 2304, 4, type_KV));  // prompt: 8 rows a list
++        test_cases.emplace_back(new test_flash_attn_ext_rows(128, 128, 8, 2, 2048, 3, 3, 768, 4, type_KV));        // other sizes, a short group
++    }
++    // the same shape back to back with different lists: buffers of one size are likely handed out again at the same
++    // addresses, so a backend that reads a list through stale cache lines gets the previous case's list
++    for (uint32_t seed = 1; seed <= 8; ++seed) {
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 2304, 4, GGML_TYPE_Q8_0, seed));
++    }
++
+     // KV-head counts that do not divide the device count
+     for (int hs : { 128, 256, 512, }) {
+         for (int nh : { 1, 2, 6, }) {
+@@ -17250,6 +17383,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // flash attention over K/V row lists, the phone's shapes: one decode token over an 80K cache, a prompt list of 8 tokens
++    test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 1, 1, 2304, 4, GGML_TYPE_Q8_0));
++    test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

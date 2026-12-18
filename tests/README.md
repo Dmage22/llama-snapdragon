@@ -69,3 +69,10 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   DMA still read it. Convert the test model twice, plainly (gate and up as one `ffn_gate_up_exps`) and with
   `--separate-gate-up`: `run` takes whichever expert tensors a model has, and `llama-exl3-check -m fused.gguf -p
   separate.gguf` must find the two equal (difference 0).
+- `fa-rows/build.sh` (patch 0005): the Hexagon flash attention's K/V row gather (`fa_push_rows_tile`,
+  `fa_rows_list`, `fa_pop_tile`, cut out of `htp/flash-attn-ops.c` at build time) against a reference gather,
+  on an emulated DMA queue that completes early, late or mixed and a model of the NPU's caches (scalar loads see
+  what was last read until `hex_l2flush`): every list shape, row layout, head, ring fill. Removing the line drop
+  fails 720 of the 735 cases.
+- `fa-rows/phone-checks.sh` (patch 0005, on the phone): test-backend-ops' row-list cases, and decode token by
+  token against the CPU (`-b 1 -ub 1 -c 2560`, KLD over 1,280 tokens past the cell budget), rows on and off.

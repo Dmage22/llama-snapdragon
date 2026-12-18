@@ -45,5 +45,10 @@ if [ -n "$BIN" ]; then
 fi
 
 rm -rf "$out"
+if [ -f "$here/fa-rows/build.sh" ]; then
+  echo "== NPU flash attention: the K/V row gather (patch 0005)"
+  CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/fa-rows/build.sh" "$L" "$out/fa-rows" || fails=$((fails + 1))
+fi
+
 echo "$fails test programs failed"
 exit "$fails"

@@ -152,3 +152,20 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     verbatim as the new type `GGML_TYPE_EXL3_ROW6` — one 256-wide group per block, fp16 scale + 96 ring words —
     CPU-only, `GGML_OP_GET_ROWS` only, the Hexagon whitelist rejects it; the shared ±1 signs ride along as a
     separate F32 `token_embd.signs` tensor that the model graph applies after every GET_ROWS).
+
+- `0005-npu-fa-rows.patch`: flash attention over K/V row lists on the NPU. Qwen4's k-pool (QSA) layers attend
+  to a list of picked cache rows (`ggml_flash_attn_ext_rows`, `src[5]`), which the Hexagon backend refused, so
+  llama-context fell back to dense masked attention over the whole cache every token (12-15 % slower writing
+  past 30K). Behind `GGML_HEXAGON_FA_ROWS=1` (default 0: unchanged until the phone has proven it).
+  - The kernels (HMX f16 and w8a8, HVX f16, HVX split-kv) iterate the list instead of the cache cells. Each
+    block's list entries are scanned when the block is issued; each run of adjacent cache rows (the picks are
+    runs of 4) is one DMA into the tile at the entries' positions, padding slots are zeroed, and a zero-size
+    sentinel follows: `fa_pop_tile` pops the runs up to it, so the compute stages see the tile the contiguous
+    path gives. When the ring has no room for a block's runs, the rows are copied in place instead.
+  - The list is a CPU op's output copied into an HTP buffer for every graph and read with scalar loads: its
+    cache lines are dropped first (`hex_l2flush`, as `htp_tensor_read` does), or a graph could attend to the
+    previous token's rows. One list per q slice; lists or caches mapped above 32 bits are refused.
+  - The solver accepts `src[5]` (I32) behind the switch, sizes the blocks from the list length, and refuses
+    lists together with the indexed bias.
+  - test-backend-ops: `test_flash_attn_ext_rows` (the k-pool shapes, F16 and Q8_0, and 8 same-shape cases
+    back to back with different lists; two perf shapes).
