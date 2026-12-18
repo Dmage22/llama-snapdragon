@@ -113,7 +113,7 @@ index 2d2bc7051..f93d2284d 100644
          return false;
      }
 diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
-index 711fce035..460aaa2a8 100644
+index 711fce035..4d6c29c5c 100644
 --- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
 @@ -152,6 +152,9 @@ struct hmx_fa_context {
@@ -126,7 +126,7 @@ index 711fce035..460aaa2a8 100644
      bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
      bool         is_w8a8;
      uint32_t     n_hvx;
-@@ -1585,6 +1588,83 @@ static inline void fa_hvx_qk_sfm_group(
+@@ -1585,6 +1588,87 @@ static inline void fa_hvx_qk_sfm_group(
      }
  }
  
@@ -196,9 +196,13 @@ index 711fce035..460aaa2a8 100644
 +
 +// Pop a K/V tile. With row lists the runs queued ahead of the block's sentinel are popped with it:
 +// the sentinel is the one descriptor whose source is its destination (a zero-size marker on the
-+// tile), while every real transfer goes between DDR and VTCM, so the contiguous path's single
-+// descriptor ends the loop at once and both paths hand back the tile base.
-+static inline void * fa_pop_tile(dma_queue * dma_q) {
++// tile), while every real transfer goes between DDR and VTCM. The contiguous path queues a single
++// descriptor and no sentinel (its src is the cache in DDR, never its dst), so it pops exactly one:
++// looping there would eat the V, mask and later descriptors and run the ring dry.
++static inline void * fa_pop_tile(dma_queue * dma_q, bool rows) {
++    if (!rows) {
++        return (void *) dma_queue_pop(dma_q).dst;
++    }
 +    dma_data d;
 +    do {
 +        d = dma_queue_pop(dma_q);
@@ -210,7 +214,7 @@ index 711fce035..460aaa2a8 100644
  static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl(
          const htp_thread_t *        th,
          unsigned int                nth,
-@@ -1604,7 +1684,10 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1604,7 +1688,10 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
      const uint32_t neq2 = q->ne[2];
  
      const uint32_t nek0 = k->ne[0];
@@ -222,7 +226,7 @@ index 711fce035..460aaa2a8 100644
  
      const uint32_t nev0 = v->ne[0];
  
-@@ -1717,6 +1800,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1717,6 +1804,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
              }
          }
  
@@ -234,7 +238,7 @@ index 711fce035..460aaa2a8 100644
          // all rows of a group share the token (G_local > 1 only when neq1 == 1)
          const dma_addr_t ip_base = bias_mode ? bias_indices->data + (iq3 * neq1 + iq1) * bias_indices->nb[1] : 0;
  
-@@ -1767,12 +1855,20 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1767,12 +1859,20 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
              // K
              const dma_addr_t k_src = k->data + ic_start*nbk1 + ik2*nbk2 + ik3*nbk3;
              uint8_t * k_dst = spad_k + (step % 2) * factx->size_k_block;
@@ -255,18 +259,18 @@ index 711fce035..460aaa2a8 100644
  
              // Mask
              if (mask) {
-@@ -1805,8 +1901,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1805,8 +1905,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
              const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
  
              // Wait for DMA
 -            uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst; // K
 -            uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst; // V
-+            uint8_t * k_base = fa_pop_tile(dma_q); // K
-+            uint8_t * v_base = fa_pop_tile(dma_q); // V
++            uint8_t * k_base = fa_pop_tile(dma_q, rows_list_base != NULL); // K
++            uint8_t * v_base = fa_pop_tile(dma_q, rows_list_base != NULL); // V
              __fp16  * m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
              const uint8_t * i_base = bias_mode ? (const uint8_t *) dma_queue_pop(dma_q).dst : NULL; // bins
  
-@@ -1826,7 +1922,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1826,7 +1926,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
                  const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
  
                  const dma_addr_t k_src = k->data + next_ic_start*nbk1 + ik2*nbk2 + ik3*nbk3;
@@ -278,7 +282,7 @@ index 711fce035..460aaa2a8 100644
              }
  
              if (factx->v_prep_fn) {
-@@ -1847,7 +1947,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+@@ -1847,7 +1951,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
  
                  // V
                  const dma_addr_t v_src = v->data + next_ic_start*nbv1 + iv2*nbv2 + iv3*nbv3;
@@ -290,7 +294,7 @@ index 711fce035..460aaa2a8 100644
  
                  // Mask
                  if (mask) {
-@@ -1959,7 +2063,12 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+@@ -1959,7 +2067,12 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
  
      const uint32_t DK   = k->ne[0];
      const uint32_t DV   = v->ne[0];
@@ -304,7 +308,7 @@ index 711fce035..460aaa2a8 100644
  
      const uint32_t nbq1 = q->nb[1];
      const uint32_t nbq2 = q->nb[2];
-@@ -2039,11 +2148,19 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+@@ -2039,11 +2152,19 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
  
          const dma_addr_t k_src = k->data + ic_start * nbk1 + kv_head * nbk2;
          uint8_t *        k_dst = spad_k + (p & 1) * factx->size_k_block;
@@ -324,18 +328,18 @@ index 711fce035..460aaa2a8 100644
  
          if (mask) {
              const dma_addr_t m_src = mp_base + ic_start * sizeof(__fp16);
-@@ -2072,8 +2189,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+@@ -2072,8 +2193,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
          const uint32_t ic_start           = ib * FLASH_ATTN_BLOCK_SIZE;
          const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
  
 -        uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst;
 -        uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst;
-+        uint8_t * k_base = fa_pop_tile(dma_q);
-+        uint8_t * v_base = fa_pop_tile(dma_q);
++        uint8_t * k_base = fa_pop_tile(dma_q, rows_list_base != NULL);
++        uint8_t * v_base = fa_pop_tile(dma_q, rows_list_base != NULL);
          __fp16 *  m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL;
          const uint8_t * i_base = bias_mode ? (const uint8_t *) dma_queue_pop(dma_q).dst : NULL;
  
-@@ -2092,7 +2209,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+@@ -2092,7 +2213,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
              const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
  
              const dma_addr_t k_src = k->data + next_ic_start * nbk1 + kv_head * nbk2;
@@ -347,7 +351,7 @@ index 711fce035..460aaa2a8 100644
          }
  
          if (factx->v_prep_fn) {
-@@ -2111,7 +2232,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
+@@ -2111,7 +2236,11 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_split_kv_th
              const uint32_t next_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - next_ic_start);
  
              const dma_addr_t v_src = v->data + next_ic_start * nbv1 + kv_head * nbv2;
@@ -359,7 +363,7 @@ index 711fce035..460aaa2a8 100644
  
              if (mask) {
                  const dma_addr_t m_src = mp_base + next_ic_start * sizeof(__fp16);
-@@ -5284,11 +5409,17 @@ static inline void fa_push_kv_head_init(
+@@ -5284,11 +5413,17 @@ static inline void fa_push_kv_head_init(
              fa_push_bias_tab_dma(dma_q, factx, q_start, kv_head, n_rows_q);
          }
  
@@ -377,7 +381,7 @@ index 711fce035..460aaa2a8 100644
  
          if (factx->pipeline && mask) {
              if (__builtin_expect(factx->mask_broadcast, true)) {
-@@ -5310,10 +5441,16 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor
+@@ -5310,10 +5445,16 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor
                                       size_t m_line_bytes, size_t n_rows_q, size_t nek1, size_t prefetch_buf, struct hmx_fa_context * factx) {
      const uint32_t  prefetch_start = b * Bc;
      const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
@@ -394,7 +398,7 @@ index 711fce035..460aaa2a8 100644
  
      if (mask) {
          if (__builtin_expect(factx->mask_broadcast, true)) {
-@@ -5352,7 +5489,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5352,7 +5493,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
      const uint32_t neq2 = q->ne[2];  // n_heads
      const uint32_t neq3 = q->ne[3];  // n_seqs
  
@@ -405,7 +409,7 @@ index 711fce035..460aaa2a8 100644
  
      const uint32_t nev0 = v->ne[0];  // head_dim (DV)
  
-@@ -5377,6 +5516,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5377,6 +5520,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
      factx.sinks          = octx->src[4];  // NULL if this op has no attention sinks
      factx.k              = k;
      factx.v              = v;
@@ -414,7 +418,7 @@ index 711fce035..460aaa2a8 100644
      factx.n_hvx          = kparams->n_hvx;
      factx.DK             = DK;
      factx.DV             = DV;
-@@ -5635,6 +5776,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5635,6 +5780,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
      // ======== Main loop ========
      for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
          const uint32_t im3 = mask ? fastmodulo(ib3, mask->ne[3], &factx.src3_div3) : 0;
@@ -422,52 +426,67 @@ index 711fce035..460aaa2a8 100644
          factx.bias_t0 = ib3 * neq1;
          for (uint32_t q_start = q_start_min; q_start < q_start_max; q_start += Br) {
              const uint32_t n_rows_q       = hex_smin(Br, neq1 - q_start);
-@@ -5723,7 +5865,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5723,7 +5869,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                      }
  
                      // Prep and start QK-dot(0)
 -                    void * curr_k0 = (void *) dma_queue_pop(dma_q).dst;
-+                    void * curr_k0 = fa_pop_tile(dma_q);
++                    void * curr_k0 = fa_pop_tile(dma_q, factx.kv_rows != NULL);
                      fa_phase_k_interleave(&factx, b0_rows, k_src_stride, curr_k0, b0_start, 0);
  
                      if (factx.is_w8a8) {
-@@ -5755,7 +5897,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5755,7 +5901,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                          const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
  
                          // ---- 1. Pop and run V-prep for current block ----
 -                        void * curr_v = (void *) dma_queue_pop(dma_q).dst;
-+                        void * curr_v = fa_pop_tile(dma_q);
++                        void * curr_v = fa_pop_tile(dma_q, factx.kv_rows != NULL);
                          fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[buf_idx], n_tiles_per_bc, kv_start, buf_idx);
  
                          // ---- 2. Pop and run mask-prep for current block ----
-@@ -5813,7 +5955,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5813,7 +5959,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                              const uint32_t next_rows  = hex_smin(Bc, nek1 - next_start);
                              const size_t   next_buf   = 1 - buf_idx;
  
 -                            void * next_k = (void *) dma_queue_pop(dma_q).dst;
-+                            void * next_k = fa_pop_tile(dma_q);
++                            void * next_k = fa_pop_tile(dma_q, factx.kv_rows != NULL);
                              fa_phase_k_interleave(&factx, next_rows, k_src_stride, next_k, next_start, next_buf);
  
                              if (factx.is_w8a8) {
-@@ -5963,7 +6105,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5956,14 +6102,22 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                             const uint32_t  prefetch_start = prefetch_blk * Bc;
+                             const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
+                             const size_t    prefetch_buf   = 1 - buf_idx;
++                            if (factx.kv_rows) {
++                                // the sequential loop gathers through the list too (it runs when a head has
++                                // under 3 blocks or the mask does not broadcast), like fa_prefetch_block
++                                const int32_t * list = fa_rows_list(factx.kv_rows, factx.rows_i3, prefetch_start);
++                                fa_push_rows_tile(dma_q, k, (uint8_t *) factx.vtcm_k_fp16[prefetch_buf], size_k_row_padded, size_k_row, ik2, list, prefetch_rows);
++                                fa_push_rows_tile(dma_q, v, (uint8_t *) factx.vtcm_v_fp16[prefetch_buf], size_v_row_padded, size_v_row, iv2, list, prefetch_rows);
++                            } else {
+                             const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+                             dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
+                             const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+                             dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row, prefetch_rows);
++                            }
                          }
  
                          // Wait for current K DMA and interleave
 -                        void * curr_k = (void *) dma_queue_pop(dma_q).dst;
-+                        void * curr_k = fa_pop_tile(dma_q);
++                        void * curr_k = fa_pop_tile(dma_q, factx.kv_rows != NULL);
                          fa_phase_k_interleave(&factx, kv_rows, k_src_stride, curr_k, kv_start, 0);
  
                          if (factx.is_w8a8) {
-@@ -5993,7 +6135,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -5993,7 +6147,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                          }
  
                          // Wait for current V DMA and interleave
 -                        void * curr_v = (void *) dma_queue_pop(dma_q).dst;
-+                        void * curr_v = fa_pop_tile(dma_q);
++                        void * curr_v = fa_pop_tile(dma_q, factx.kv_rows != NULL);
                          fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[0], n_tiles_per_bc, kv_start, 0);
  
                          // ---- Phase 3: softmax + build_D ----
-@@ -6117,6 +6259,13 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -6117,6 +6271,13 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
          return HTP_STATUS_INVAL_PARAMS;
      }
  
@@ -481,7 +500,7 @@ index 711fce035..460aaa2a8 100644
      if (kparams->kernel_type == HTP_FA_KERNEL_HMX_F16 || kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8) {
          return hmx_flash_attn_ext(octx);
      }
-@@ -6283,7 +6432,9 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+@@ -6283,7 +6444,9 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
  
      if (has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
          factx.n_active_blocks = fa_scan_active_blocks(
