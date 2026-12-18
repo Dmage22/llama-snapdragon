@@ -1,6 +1,6 @@
 # Patches (branch `streaming`)
 
-Applied in order to llama.cpp `0da2b846` by the build workflow; the result is published as the
+Applied in order to llama.cpp `5079a972` by the build workflow; the result is published as the
 `streaming-build` pre-release, whose tag is moved to the commit each run builds (the `latest` release
 stays plain upstream). The earlier `streaming` pre-release had the branch's name, and its tag never
 moved from the branch's first commit: `git checkout streaming` took the tag. Tests: `tests/`.
