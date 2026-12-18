@@ -523,6 +523,24 @@ index c57b66232..4d9e0c320 100644
  };
  
  // Indexed-bias table dtype as seen by the kernels
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8047f9ed3..f9a2e599b 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1129,9 +1129,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+         cb(sel, "indexer_sel", il);
+ 
+-        // probed with the row-list attention: a backend without the op keeps the mask path
+-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
++        // the row-list attention itself is probed where it is built (build_attn_mha registers the
++        // flash attention node); the lists are not: a backend may take the attention but not the
++        // list builder (the Hexagon NPU), and the scheduler copies the CPU-built lists over like
++        // the mask, so probing the builders here turned the rows path off on such a backend
+ 
+         return sel;
+     }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index 8829a2799..cc06fbe53 100644
 --- a/tests/test-backend-ops.cpp
