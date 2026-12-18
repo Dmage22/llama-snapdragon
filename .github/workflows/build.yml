@@ -14,6 +14,10 @@ on:
       release:
         description: the pre-release to publish to; its tag is moved to the commit built, so it must not be a branch's name
         default: streaming-build
+      tests:
+        description: also build test-backend-ops and put it in bin/ (for the phone's backend checks)
+        type: boolean
+        default: false
       toolchain:
         description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it), pinned by its digest
         default: v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
@@ -74,12 +78,13 @@ jobs:
         working-directory: llama.cpp
         run: |
           cp docs/backend/snapdragon/CMakeUserPresets.json .
-          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace \
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace -e TESTS="${{ inputs.tests && 'ON' || 'OFF' }}" \
             --platform linux/amd64 "$IMAGE" bash -c '
               set -euo pipefail
-              cmake --preset arm64-android-snapdragon-release -B build-snapdragon -DLLAMA_BUILD_TESTS=OFF
+              cmake --preset arm64-android-snapdragon-release -B build-snapdragon -DLLAMA_BUILD_TESTS="$TESTS"
               cmake --build build-snapdragon -j"$(nproc)"
               cmake --install build-snapdragon --prefix /workspace/pkg/llama.cpp
+              if [ "$TESTS" = ON ]; then cp build-snapdragon/bin/test-backend-ops /workspace/pkg/llama.cpp/bin/; fi
               ndk="${ANDROID_NDK_ROOT:-/opt/android-ndk-r28b}"
               cp "$(find "$ndk/toolchains/llvm/prebuilt" -path "*aarch64-linux-android/libc++_shared.so" | head -1)" \
                 /workspace/pkg/llama.cpp/lib/
