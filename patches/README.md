@@ -168,4 +168,6 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   - The solver accepts `src[5]` (I32) behind the switch, sizes the blocks from the list length, and refuses
     lists together with the indexed bias.
   - test-backend-ops: `test_flash_attn_ext_rows` (the k-pool shapes, F16 and Q8_0, and 8 same-shape cases
-    back to back with different lists; two perf shapes).
+    back to back with different lists; two perf shapes), plus lists through HMX's sequential loop (short
+    lists; a mask per head, `mh`) and the same shapes without a list (`rows=0`), which drive the contiguous
+    path a3efe78 fixed.

@@ -24,6 +24,7 @@ struct htp_tensor {
 extern int emu_mode;       // 0: at the pop, 1: at the push, 2: either
 extern unsigned emu_copies;    // transfers the emulated engine carried out
 extern unsigned emu_drops;     // cache lines the kernel dropped before loading
+extern unsigned emu_underflow; // pops of an empty queue
 
 // ---- the caches: (real, shadow) pairs; the kernels are given the shadow's address ----
 #define EMU_PAIRS 4
@@ -96,7 +97,7 @@ static inline bool dma_queue_push(dma_queue * q, dma_data d, size_t ds, size_t s
 }
 
 static inline dma_data dma_queue_pop(dma_queue * q) {
-    if (q->pop == q->push) { printf("pop of an empty DMA queue\n"); abort(); }
+    if (q->pop == q->push) { emu_underflow++; return (dma_data) { 0, 0 }; }  // the kernel popped more than it queued
     emu_copy(q, q->pop);  // the engine finishes in order: everything before it too
     return q->r[q->pop++ & (EMU_CAP - 1)].d;
 }

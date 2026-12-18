@@ -73,6 +73,12 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   `fa_rows_list`, `fa_pop_tile`, cut out of `htp/flash-attn-ops.c` at build time) against a reference gather,
   on an emulated DMA queue that completes early, late or mixed and a model of the NPU's caches (scalar loads see
   what was last read until `hex_l2flush`): every list shape, row layout, head, ring fill. Removing the line drop
-  fails 720 of the 735 cases.
+  fails 720 of the 735 cases. `paths.c` replays each kernel path's K/V queue traffic (HVX, HMX pipelined, HMX
+  sequential; with a list and without) through the same helpers: every pop must hand back its block's tile and
+  rows, and the queue must drain without being popped dry. The source before a3efe78 fails all 456 cases that
+  pop a tile without a list; the sequential prefetch replayed as it was then fails the 180 list cases that
+  prefetch, which `build.sh` requires.
 - `fa-rows/phone-checks.sh` (patch 0005, on the phone): test-backend-ops' row-list cases, and decode token by
   token against the CPU (`-b 1 -ub 1 -c 2560`, KLD over 1,280 tokens past the cell budget), rows on and off.
+  The test-backend-ops cases include lists through HMX's sequential loop (2 blocks; a mask per head) and the
+  same shapes without a list (`rows=0`).

@@ -524,10 +524,10 @@ index c57b66232..4d9e0c320 100644
  
  // Indexed-bias table dtype as seen by the kernels
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8829a2799..b622c9976 100644
+index 8829a2799..cc06fbe53 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11192,6 +11192,125 @@ struct test_flash_attn_ext : public test_case {
+@@ -11192,6 +11192,147 @@ struct test_flash_attn_ext : public test_case {
      }
  };
  
@@ -548,9 +548,11 @@ index 8829a2799..b622c9976 100644
 +
 +    const ggml_type type_KV;
 +    const uint32_t  seed;   // the lists drawn: same-shape cases back to back differ only in it
++    const int64_t   mh;     // mask heads: 1 = one mask for all heads, nh = a mask per head (HMX: the sequential loop)
++    const bool      rows;   // false: the same attention without a list, over the whole cache (the kernels' other side)
 +
 +    std::string vars() override {
-+        return VARS_TO_STR11(hsk, hsv, nh, nkvh, kv, nb, ns, n_res, kpool, type_KV, seed);
++        return VARS_TO_STR13(hsk, hsv, nh, nkvh, kv, nb, ns, n_res, kpool, type_KV, seed, mh, rows);
 +    }
 +
 +    double max_nmse_err() override {
@@ -559,26 +561,33 @@ index 8829a2799..b622c9976 100644
 +
 +    uint64_t op_flops(ggml_tensor * t) override {
 +        GGML_UNUSED(t);
-+        return 2 * nh * ns * nb * (hsk + hsv) * n_res;
++        return 2 * nh * ns * nb * (hsk + hsv) * (rows ? n_res : kv);
 +    }
 +
 +    test_flash_attn_ext_rows(int64_t hsk, int64_t hsv, int64_t nh, int64_t nkvh, int64_t kv, int64_t nb, int64_t ns, int64_t n_res, int64_t kpool,
-+                             ggml_type type_KV = GGML_TYPE_F16, uint32_t seed = 0)
-+        : hsk(hsk), hsv(hsv), nh(nh), nkvh(nkvh), kv(kv), nb(nb), ns(ns), n_res(n_res), kpool(kpool), type_KV(type_KV), seed(seed) {}
++                             ggml_type type_KV = GGML_TYPE_F16, uint32_t seed = 0, int64_t mh = 1, bool rows = true)
++        : hsk(hsk), hsv(hsv), nh(nh), nkvh(nkvh), kv(kv), nb(nb), ns(ns), n_res(n_res), kpool(kpool), type_KV(type_KV), seed(seed),
++          mh(mh), rows(rows) {}
 +
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, ns);
 +        ggml_set_name(q, "q");
-+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hsk, kv, nkvh, 1);
++        // without a list each q slice has its own cache, as plain flash attention wants
++        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hsk, kv, nkvh, rows ? 1 : ns);
 +        ggml_set_name(k, "k");
-+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hsv, kv, nkvh, 1);
++        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hsv, kv, nkvh, rows ? 1 : ns);
 +        ggml_set_name(v, "v");
-+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_res, nb, 1, ns);
++        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, rows ? n_res : kv, nb, mh, ns);
 +        ggml_set_name(m, "m");
-+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_res, ns);
-+        ggml_set_name(r, "r");
 +
-+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
++        ggml_tensor * out;
++        if (rows) {
++            ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_res, ns);
++            ggml_set_name(r, "r");
++            out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
++        } else {
++            out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
++        }
 +        ggml_prec_set_acc(out, GGML_PREC_F32);
 +        ggml_set_name(out, "out");
 +
@@ -595,8 +604,10 @@ index 8829a2799..b622c9976 100644
 +        ggml_tensor * m = ggml_get_tensor(ctx, "m");
 +        ggml_tensor * r = ggml_get_tensor(ctx, "r");
 +
-+        std::vector<int32_t> rows(n_res * ns, -1);
-+        std::vector<ggml_fp16_t> mask(n_res * nb * ns, ggml_fp32_to_fp16(-INFINITY));
++        // without a list the mask's columns are the cache's cells: an identity list draws it the same way
++        const int64_t n_col = this->rows ? n_res : kv;
++        std::vector<int32_t> rows(n_col * ns, -1);
++        std::vector<ggml_fp16_t> mask(n_col * nb * mh * ns, ggml_fp32_to_fp16(-INFINITY));
 +
 +        uint32_t rng = 0x12345678u + 0x9E3779B9u * seed;
 +        auto next = [&rng]() {
@@ -609,43 +620,54 @@ index 8829a2799..b622c9976 100644
 +        const int64_t n_tail   = std::min(kpool - 1, n_res - n_picks * kpool);
 +
 +        for (int64_t s = 0; s < ns; ++s) {
-+            // the picks: whole blocks of the cache in a shuffled order
-+            std::vector<int64_t> blocks(n_blocks);
-+            for (int64_t b = 0; b < n_blocks; ++b) {
-+                blocks[b] = b;
-+            }
-+            for (int64_t i = 0; i < n_picks; ++i) {
-+                const int64_t j = i + next() % (n_blocks - i);
-+                std::swap(blocks[i], blocks[j]);
-+            }
-+            int64_t e = 0;
-+            for (int64_t p = 0; p < n_picks; ++p) {
-+                for (int64_t c = 0; c < kpool; ++c) {
-+                    rows[s * n_res + e++] = int32_t(blocks[p] * kpool + c);
++            if (!this->rows) {
++                for (int64_t i = 0; i < kv; ++i) {
++                    rows[s * n_col + i] = int32_t(i);
 +                }
-+            }
-+            // the tail: single cells here and there
-+            for (int64_t t = 0; t < n_tail; ++t) {
-+                rows[s * n_res + e++] = int32_t(next() % kv);
-+            }
-+
-+            // each q row sees most of the live entries, a different most
-+            for (int64_t q = 0; q < nb; ++q) {
-+                bool any = false;
-+                for (int64_t i = 0; i < n_res; ++i) {
-+                    const bool live = rows[s * n_res + i] >= 0 && next() % 5 != 0;
-+                    if (live) {
-+                        any = true;
-+                        mask[(s * nb + q) * n_res + i] = ggml_fp32_to_fp16(0.0f);
++            } else {
++                // the picks: whole blocks of the cache in a shuffled order
++                std::vector<int64_t> blocks(n_blocks);
++                for (int64_t b = 0; b < n_blocks; ++b) {
++                    blocks[b] = b;
++                }
++                for (int64_t i = 0; i < n_picks; ++i) {
++                    const int64_t j = i + next() % (n_blocks - i);
++                    std::swap(blocks[i], blocks[j]);
++                }
++                int64_t e = 0;
++                for (int64_t p = 0; p < n_picks; ++p) {
++                    for (int64_t c = 0; c < kpool; ++c) {
++                        rows[s * n_res + e++] = int32_t(blocks[p] * kpool + c);
 +                    }
 +                }
-+                if (!any) {
-+                    mask[(s * nb + q) * n_res] = ggml_fp32_to_fp16(0.0f);
++                // the tail: single cells here and there
++                for (int64_t t = 0; t < n_tail; ++t) {
++                    rows[s * n_res + e++] = int32_t(next() % kv);
++                }
++            }
++
++            // each q row sees most of the live entries, a different most (and with a mask per head, per head)
++            for (int64_t h = 0; h < mh; ++h) {
++                for (int64_t q = 0; q < nb; ++q) {
++                    bool any = false;
++                    const int64_t m0 = ((s * mh + h) * nb + q) * n_col;
++                    for (int64_t i = 0; i < n_col; ++i) {
++                        const bool live = rows[s * n_col + i] >= 0 && next() % 5 != 0;
++                        if (live) {
++                            any = true;
++                            mask[m0 + i] = ggml_fp32_to_fp16(0.0f);
++                        }
++                    }
++                    if (!any) {
++                        mask[m0] = ggml_fp32_to_fp16(0.0f);
++                    }
 +                }
 +            }
 +        }
 +
-+        ggml_backend_tensor_set(r, rows.data(), 0, rows.size() * sizeof(int32_t));
++        if (r) {
++            ggml_backend_tensor_set(r, rows.data(), 0, rows.size() * sizeof(int32_t));
++        }
 +        ggml_backend_tensor_set(m, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
 +    }
 +};
@@ -653,7 +675,7 @@ index 8829a2799..b622c9976 100644
  struct test_flash_attn_ext_swa : public test_flash_attn_ext {
      const int64_t n_swa;
      const int64_t pos_shift;
-@@ -16322,6 +16441,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16322,6 +16463,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -670,11 +692,29 @@ index 8829a2799..b622c9976 100644
 +    for (uint32_t seed = 1; seed <= 8; ++seed) {
 +        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 2304, 4, GGML_TYPE_Q8_0, seed));
 +    }
++    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
++        // lists through HMX's sequential loop: under 3 blocks (how many entries that is depends on the block size
++        // the solver picks, so several lengths, each 2 blocks for some block size), and a mask per head (never
++        // pipelined, whatever the length)
++        for (int64_t n_res : { 96, 160, 320, 640 }) {
++            test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, n_res, 4, type_KV));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 2304, 4, type_KV, 0, 16));
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 8192, 8, 2, 2 * 2304, 4, type_KV, 0, 16));
++        // the same shapes without a list, over the whole cache: HVX and HMX pipelined (long), HMX sequential (short,
++        // or a mask per head)
++        for (int64_t kv : { 160, 320, 4096 }) {
++            test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, kv, 1, 1, kv, 4, type_KV, 0, 1, false));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 4096, 4, type_KV, 0, 16, false));
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 8, 1, 4096, 4, type_KV, 0, 1, false));
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 8, 1, 4096, 4, type_KV, 0, 16, false));
++    }
 +
      // KV-head counts that do not divide the device count
      for (int hs : { 128, 256, 512, }) {
          for (int nh : { 1, 2, 6, }) {
-@@ -17250,6 +17383,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17250,6 +17423,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      std::vector<std::unique_ptr<test_case>> test_cases;
  
