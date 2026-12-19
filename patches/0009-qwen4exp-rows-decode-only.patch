@@ -1,0 +1,131 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2255fa1d6..82058cf8e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -901,9 +901,20 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
+     const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
+     // without allocations, the reserve gives the sizes that the buffers would have
+     std::vector<size_t> sizes(backend_ptrs.size(), 0);
+-    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+-        LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
+-        return res;
++    // a model may build the ubatches of one sequence differently (qwen4exp: K/V row lists only up to 8 tokens a
++    // sequence), so with several sequences the one-sequence graph is reserved too: the buffers keep the larger size
++    for (uint32_t n_s : { n_seqs > 1 ? 1u : 0u, n_seqs }) {
++        if (n_s == 0) {
++            continue;
++        }
++        std::vector<size_t> sizes_s(backend_ptrs.size(), 0);
++        if (!graph_reserve(n_measured, n_s, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes_s.data() : nullptr)) {
++            LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
++            return res;
++        }
++        for (size_t ib = 0; ib < sizes.size(); ++ib) {
++            sizes[ib] = std::max(sizes[ib], sizes_s[ib]);
++        }
+     }
+     for (ggml_backend_t backend : backends) {
+         const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+@@ -1180,8 +1191,18 @@ void llama_context::sched_reserve() {
+     // the MoE cache uses what the graphs of small ubatches leave of the compute buffer
+     if (moe_cache && moe_cache->spare_backend() != nullptr && memory && !model.no_alloc() && !cparams.training && model.hdmd.rot.empty() && !sched_child) {
+         const uint32_t n_small = (uint32_t) moe_cache->spare_n_tokens()/n_seqs*n_seqs;
+-        if (n_small > 0 && n_small < n_tokens && graph_reserve(n_small, n_seqs, std::min(n_small, cparams.n_outputs_max), mctx.get())) {
+-            moe_cache->spare_on(sched.get());
++        // a model may build the ubatches of one sequence differently (qwen4exp: K/V row lists only up to 8 tokens a
++        // sequence), so with several sequences the lent memory also leaves the plan of the one-sequence graph
++        std::vector<size_t> plan_min;
++        bool ok = n_small > 0 && n_small < n_tokens;
++        if (ok && n_seqs > 1) {
++            ok = graph_reserve(n_small, 1, std::min(n_small, cparams.n_outputs_max), mctx.get()) != nullptr;
++            for (int c = 0; ok && ggml_backend_sched_get_chunk(sched.get(), moe_cache->spare_backend(), c); ++c) {
++                plan_min.push_back(ggml_backend_sched_get_chunk_plan(sched.get(), moe_cache->spare_backend(), c));
++            }
++        }
++        if (ok && graph_reserve(n_small, n_seqs, std::min(n_small, cparams.n_outputs_max), mctx.get())) {
++            moe_cache->spare_on(sched.get(), plan_min);
+         }
+     }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index d50c457d1..d0f13fd20 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2449,7 +2449,7 @@ struct llama_moe_cache::impl {
+     }
+ 
+     // after the plan of the largest small graph: lend what it leaves of the compute buffer
+-    void spare_on(ggml_backend_sched_t sched) {
++    void spare_on(ggml_backend_sched_t sched, const std::vector<size_t> & plan_min) {
+         spare_off();
+         ggml_backend_t backend = spare_backend();
+         if (backend == nullptr) {
+@@ -2487,7 +2487,7 @@ struct llama_moe_cache::impl {
+             r.base = (uint8_t *) ggml_backend_buffer_get_base(chunk);
+             r.size = ggml_backend_buffer_get_size(chunk);
+             // a quarter more than the plan, for graphs of other shapes (see spare_check)
+-            const size_t plan = ggml_backend_sched_get_chunk_plan(sched, backend, c);
++            const size_t plan = std::max(ggml_backend_sched_get_chunk_plan(sched, backend, c), (size_t) c < plan_min.size() ? plan_min[c] : 0);
+             r.offs = GGML_PAD(plan + plan/4, alignment);
+             if (r.offs < r.size) {
+                 r.buf.reset(lend_buffer(chunk));
+@@ -3926,8 +3926,8 @@ int64_t llama_moe_cache::spare_n_tokens() const {
+     return impl::max_batch;
+ }
+ 
+-void llama_moe_cache::spare_on(ggml_backend_sched_t sched) {
+-    pimpl->spare_on(sched);
++void llama_moe_cache::spare_on(ggml_backend_sched_t sched, const std::vector<size_t> & plan_min) {
++    pimpl->spare_on(sched, plan_min);
+ }
+ 
+ void llama_moe_cache::spare_off() {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index a3b803910..939348006 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -79,7 +79,8 @@ public:
+     // the largest ubatch that reads them
+     int64_t spare_n_tokens() const;
+     // after the reserve of a graph of spare_n_tokens tokens, with the compute buffer in its final size
+-    void spare_on(ggml_backend_sched_t sched);
++    // plan_min: per chunk of the spare backend's buffer, a plan of another small graph that the lent memory must leave
++    void spare_on(ggml_backend_sched_t sched, const std::vector<size_t> & plan_min = {});
+     // before the compute buffer is freed
+     void spare_off();
+     // a graph that is not of a ubatch used the compute buffer
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3055e740b..90cb498f8 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -882,22 +882,24 @@ public:
+ 
+     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
+     // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
+-    // size, so the prompt-size reserve graph covers them all
++    // size
+     static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
+         return n_group*GGML_PAD(n_sel, 256);
+     }
+ 
+     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+     // sequences of a unified cache cost nothing
+-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
+-    // the query tile of the flash attention kernels
+-    // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+-    // the growing graphs of a prompt then re-plan it at every ubatch
++    // only ubatches of few tokens per sequence (decode, drafts) take lists, one per token. a prompt takes the mask: one
++    // list per group of tokens makes each group gather its own K/V rows, 5-7 times the rows that the mask's flash
++    // attention reads at a deep cache (3.2x slower prompts on the NPU at 1 list per 8 tokens), while the mask path
++    // reads the cache once per query block of the whole ubatch
++    // so the prompt-size reserve graph is the mask's, and the graphs of up to 8 tokens a sequence replace its
++    // allocation with their own, smaller one
+     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
+-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
++        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 0;
+     }
+ 
+     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]

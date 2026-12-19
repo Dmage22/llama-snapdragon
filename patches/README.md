@@ -193,3 +193,9 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   they leave 64 slots free (`FA_ROWS_RING_RESERVE`), else the rows are copied in place.
   - test-backend-ops: `test_flash_attn_ext_rows` with lists built as qwen4exp's (`grouped=1`), a 1,024-token
     ubatch (q [256, 8, 16, 128], lists [18432, 128]) at kv 3072 and 30720; a perf case at 30720.
+- `0009-qwen4exp-rows-decode-only.patch`: K/V row lists only for ubatches of up to 8 tokens a sequence (decode,
+  drafts: one list per token); prompts take the n_kv-wide mask again. One list per 8 tokens made each group gather its
+  own K/V rows, 5-7 times what the mask's flash attention reads at a deep cache: prompts ran 3.2x slower on the NPU,
+  while decode is 9 % faster with rows. The prompt graph and compute buffer are the rows-off ones, so the MoE cache's
+  spare is too. With several sequences the spare and borrow also reserve the one-sequence small graph (masked where
+  the all-sequence one takes rows) and keep the larger. `GGML_HEXAGON_FA_ROWS` stays the switch.
