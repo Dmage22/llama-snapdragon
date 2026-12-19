@@ -1,0 +1,1649 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c62d504cb..d551d0ff0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3290,9 +3290,12 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 32u*model.hparams.n_layer_all;
+     }
+ 
+-    // LLAMA_MOE_PREDICT (qwen4exp): the next layer's mixer, router and top-k in each decode layer, ~20 nodes
+-    if (const char * e = getenv("LLAMA_MOE_PREDICT"); e != nullptr && atoi(e) != 0) {
+-        res += 32u*model.hparams.n_layer_all;
++    // LLAMA_MOE_PREDICT or LLAMA_MOE_CACHE_PREFETCH (qwen4exp): the next layer's mixer, router and top-k in each decode layer, ~20 nodes
++    for (const char * name : { "LLAMA_MOE_PREDICT", "LLAMA_MOE_CACHE_PREFETCH" }) {
++        if (const char * e = getenv(name); e != nullptr && atoi(e) != 0) {
++            res += 32u*model.hparams.n_layer_all;
++            break;
++        }
+     }
+ 
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+diff --git a/src/llama-moe-cache-lru.h b/src/llama-moe-cache-lru.h
+new file mode 100644
+index 000000000..90b1a3dcb
+--- /dev/null
++++ b/src/llama-moe-cache-lru.h
+@@ -0,0 +1,456 @@
++#pragma once
++
++// The MoE cache's slot assignment (llama-moe-cache.cpp). Apart from llama, so that tests can build it alone.
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++// ClassLRU: one LRU list per frequency class, over the experts of a group of layers
++// slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
++// CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
++// class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
++// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
++// prefetch (see reserve): a slot being written is pending, no slot map points at it and it is nobody's victim until the write
++// is committed or the slot released
++struct moe_cache_lru {
++    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
++    static constexpr float crf_half_life = 128.0f; // tokens
++    static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
++
++    int32_t n_expert = 0;
++    int32_t n_slots  = 0;
++    int32_t empty    = 0; // slot of the experts that are not cached
++
++    // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
++    // the experts computed on the CPU read zero slots after the cached ones on the device
++    std::vector<int32_t *> slot_map;
++    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
++
++    // one LRU list per class, the head is the least recently used end
++    std::vector<int32_t> prev;    // [n_slots] -1 at the ends
++    std::vector<int32_t> next;    // [n_slots]
++    int32_t head[n_class];
++    int32_t tail[n_class];
++    std::vector<int8_t>  list_of; // [n_slots] class list of the slot
++    int32_t n_filled = 0;         // slots that hold an expert
++    std::vector<uint8_t> pending; // [n_slots] a prefetch writes the slot
++    int32_t n_pending = 0;
++
++    std::vector<float>   crf;      // [n_layer*n_expert]
++    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
++    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
++
++    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
++    uint32_t seen_gen = 0;
++    std::vector<int32_t> uniq;  // the distinct selected experts
++    std::vector<int32_t> misses;
++    std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
++
++    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
++        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
++        this->n_expert = n_expert;
++        slot_map.assign(n_layer, nullptr);
++        crf.assign((size_t) n_layer*n_expert, 0.0f);
++        last_use.assign((size_t) n_layer*n_expert, -1);
++        clock.assign(n_layer, 0);
++        seen.assign(n_expert, 0);
++        reset_slots(n_slots);
++    }
++
++    // empty all slots, keep the use statistics of the experts
++    // the caller sets the slot maps to the new empty value
++    void reset_slots(int32_t n_slots) {
++        // the prefetches are drained and their slots released before (see reserve)
++        GGML_ASSERT(n_pending == 0 && "MoE cache slots emptied under a prefetch");
++        this->n_slots = n_slots;
++        this->empty   = n_slots;
++        key_of.assign(n_slots, -1);
++        prev.resize(n_slots);
++        next.resize(n_slots);
++        for (int32_t s = 0; s < n_slots; ++s) {
++            prev[s] = s - 1;
++            next[s] = s + 1 < n_slots ? s + 1 : -1;
++        }
++        for (int c = 0; c < n_class; ++c) {
++            head[c] = -1;
++            tail[c] = -1;
++        }
++        head[0] = 0;
++        tail[0] = n_slots - 1;
++        list_of.assign(n_slots, 0);
++        n_filled = 0;
++        pending.assign(n_slots, 0);
++    }
++
++    // forget the cached experts and empty the slot maps, their use counts stay
++    void clear() {
++        reset_slots(n_slots);
++        for (int32_t * slots : slot_map) {
++            if (slots != nullptr) {
++                std::fill(slots, slots + n_expert, empty);
++            }
++        }
++    }
++
++    // take slot s out of its list
++    void unlink(int32_t s) {
++        const int from = list_of[s];
++        if (prev[s] >= 0) {
++            next[prev[s]] = next[s];
++        } else {
++            head[from] = next[s];
++        }
++        if (next[s] >= 0) {
++            prev[next[s]] = prev[s];
++        } else {
++            tail[from] = prev[s];
++        }
++    }
++
++    // move slot s to the most recently used end of list c
++    void move(int32_t s, int c) {
++        const int from = list_of[s];
++        if (from == c && s == tail[from]) {
++            return;
++        }
++        unlink(s);
++
++        prev[s] = tail[c];
++        next[s] = -1;
++        if (tail[c] >= 0) {
++            next[tail[c]] = s;
++        } else {
++            head[c] = s;
++        }
++        tail[c] = s;
++        list_of[s] = c;
++    }
++
++    // move slot s to the least recently used end of list c
++    void move_head(int32_t s, int c) {
++        unlink(s);
++        prev[s] = -1;
++        next[s] = head[c];
++        if (head[c] >= 0) {
++            prev[head[c]] = s;
++        } else {
++            tail[c] = s;
++        }
++        head[c] = s;
++        list_of[s] = c;
++    }
++
++    // key = index of an expert of a layer in crf and last_use
++    int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
++    int32_t key_layer (int32_t key) const { return key / n_expert; }
++    int32_t key_expert(int32_t key) const { return key % n_expert; }
++
++    // for a CRF >= 1, as after use(): log2 is >= 0 and the cast is the floor
++    static int class_of_crf(float x) {
++        return std::min(n_class - 1, (int) std::log2(x));
++    }
++
++    int class_of(int32_t key) const {
++        return class_of_crf(crf[key]);
++    }
++
++    // the decay of a CRF after d tokens
++    static float decay(int64_t d) {
++        return std::exp2(-d/crf_half_life);
++    }
++
++    // an unused key gets 1 because crf[key] is 0 prior to first use
++    // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
++    void use(int32_t il, int32_t key) {
++        crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
++        last_use[key] = clock[il];
++    }
++
++    // decay() for d < n_decay, then the least CRF of each class: the device reads them, its exp2 and log2 round differently
++    static std::vector<float> device_tables() {
++        std::vector<float> res(n_decay + n_class);
++        for (int d = 0; d < n_decay; ++d) {
++            res[d] = decay(d);
++        }
++        // log2 rounds up to c for some CRF below 2^c, so search for the least CRF of class c among the floats in [1, 2^n_class]
++        auto bits  = [](float x)    { uint32_t u; memcpy(&u, &x, sizeof(u)); return u; };
++        auto value = [](uint32_t u) { float x;    memcpy(&x, &u, sizeof(x)); return x; };
++        res[n_decay] = 0.0f;
++        for (int c = 1; c < n_class; ++c) {
++            uint32_t lo = bits(1.0f); // class < c
++            uint32_t hi = bits(std::ldexp(1.0f, n_class)); // class >= c
++            while (hi - lo > 1) {
++                const uint32_t mid = lo + (hi - lo)/2;
++                (class_of_crf(value(mid)) >= c ? hi : lo) = mid;
++            }
++            res[n_decay + c] = value(hi);
++        }
++        GGML_ASSERT(std::fma(std::ldexp(1.0f, n_class), decay(n_decay), 1.0f) == 1.0f);
++        return res;
++    }
++
++    // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
++    bool is_selected(int32_t il, int32_t key) const {
++        if (key < 0) {
++            return false; // unused slot
++        }
++        if (key_layer(key) != il) {
++            return false; // seen is per expert index, an expert of another layer can have the same index
++        }
++        return seen[key_expert(key)] == seen_gen;
++    }
++
++    // the least recently used slot of list c that this plan() does not select and no prefetch writes, -1 if none
++    int32_t candidate(int c, int32_t il) const {
++        for (int32_t s = head[c]; s >= 0; s = next[s]) {
++            if (!pending[s] && !is_selected(il, key_of[s])) {
++                return s;
++            }
++        }
++        return -1;
++    }
++
++    int32_t victim(int32_t il) const {
++        int32_t res = -1;
++        double res_score = -1.0;
++        for (int c = 0; c < n_class; ++c) {
++            const int32_t s = candidate(c, il);
++            if (s < 0) {
++                continue;
++            }
++            const int32_t key = key_of[s];
++            if (key < 0) {
++                return s; // unused slot
++            }
++            const int64_t age   = clock[key_layer(key)] - last_use[key];
++            const double  score = std::ldexp((double) age, -c); // age/2^class
++            if (score > res_score) {
++                res       = s;
++                res_score = score;
++            }
++        }
++        if (res < 0) {
++            GGML_ABORT("no MoE cache victim");
++        }
++        return res;
++    }
++
++    struct fill {
++        int32_t expert;
++        int32_t slot;
++    };
++
++    // give a slot to each expert selected by ids (n_tokens tokens) in layer il
++    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
++    // a zero slot is used at most once per token, a miss that does not get one is cached instead
++    // returns false if the ids select more distinct experts than there are slots
++    template <typename F>
++    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
++            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
++        fills.clear();
++        cpu.clear();
++        n_hit = 0;
++
++        if (++seen_gen == 0) {
++            std::fill(seen.begin(), seen.end(), 0);
++            seen_gen = 1;
++        }
++        uniq.clear();
++        for (size_t i = 0; i < n_ids; ++i) {
++            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
++            if (seen[ids[i]] != seen_gen) {
++                seen[ids[i]] = seen_gen;
++                uniq.push_back(ids[i]);
++            }
++        }
++        if (uniq.size() > (size_t) n_slots) {
++            return false;
++        }
++
++        int32_t * slots = slot_map[il];
++
++        // update the CRF of all selected experts and promote hits before choosing victims for misses
++        misses.clear();
++        for (int32_t e : uniq) {
++            const int32_t key = make_key(il, e);
++            use(il, key);
++            if (slots[e] < n_slots) {
++                move(slots[e], class_of(key));
++                n_hit++;
++            } else {
++                misses.push_back(e);
++            }
++        }
++
++        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
++        // all misses are used at the same clock, so their CRF compare without decay
++        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
++        if (n_c > 0) {
++            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
++                const float crf_a = crf[make_key(il, a)];
++                const float crf_b = crf[make_key(il, b)];
++                return crf_a != crf_b ? crf_a < crf_b : a < b;
++            });
++            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
++            token_zero.assign(n_tokens, 0);
++            size_t n_keep = n_c;
++            for (size_t i = 0; i < n_keep; ) {
++                const int32_t e = misses[i];
++                uint64_t used = 0;
++                for (int64_t it = 0; it < n_tokens; ++it) {
++                    for (int32_t k = 0; k < n_used; ++k) {
++                        if (ids[it*n_used + k] == e) {
++                            used |= token_zero[it];
++                        }
++                    }
++                }
++                int32_t z = 0;
++                while (z < 64 && (used >> z & 1)) {
++                    z++;
++                }
++                if (z >= n_zero) {
++                    std::swap(misses[i], misses[--n_keep]);
++                    continue;
++                }
++                for (int64_t it = 0; it < n_tokens; ++it) {
++                    for (int32_t k = 0; k < n_used; ++k) {
++                        if (ids[it*n_used + k] == e) {
++                            token_zero[it] |= 1ull << z;
++                        }
++                    }
++                }
++                slots[e] = n_slots + z;
++                cpu.push_back({ e, n_slots + z });
++                i++;
++            }
++            misses.erase(misses.begin(), misses.begin() + n_keep);
++        }
++
++        // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
++        // so consecutive experts often get consecutive slots and one upload
++        std::sort(misses.begin(), misses.end());
++        for (int32_t e : misses) {
++            const int32_t s = victim(il);
++            if (key_of[s] >= 0) {
++                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            } else {
++                n_filled++;
++            }
++            const int32_t key = make_key(il, e);
++            key_of[s] = key;
++            slots[e]  = s;
++            move(s, class_of(key));
++            fills.push_back({ e, s });
++        }
++        clock[il] += n_tokens;
++        return true;
++    }
++
++    bool cached(int32_t il, int32_t e) const {
++        return slot_map[il][e] < n_slots;
++    }
++
++    // a slot for a prefetch of expert e of layer il, which is not cached, while the device computes layer il_cur: called after
++    // plan(il_cur), whose selection the device reads, so none of its slots is taken. The slot holds the key from now on but no slot
++    // map points at it: it is pending until commit() or release(). It goes to the least recently used end of class 0, without a
++    // use: a guess that is not used is the first to go, so wrong guesses recycle the same cold slots
++    int32_t reserve(int32_t il_cur, int32_t il, int32_t e) {
++        GGML_ASSERT(!cached(il, e));
++        const int32_t s = victim(il_cur);
++        if (key_of[s] >= 0) {
++            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++        } else {
++            n_filled++;
++        }
++        key_of[s]  = make_key(il, e);
++        pending[s] = 1;
++        n_pending++;
++        move_head(s, 0);
++        return s;
++    }
++
++    // the write of pending slot s is done: its expert is cached from now on, where the list has it
++    // false if the expert was cached in another slot meanwhile (a late write): s is released then
++    bool commit(int32_t s) {
++        GGML_ASSERT(pending[s]);
++        const int32_t key = key_of[s];
++        int32_t & slot = slot_map[key_layer(key)][key_expert(key)];
++        if (slot < n_slots) {
++            release(s);
++            return false;
++        }
++        pending[s] = 0;
++        n_pending--;
++        slot = s;
++        return true;
++    }
++
++    // pending slot s is empty again (a dropped or failed write), the first to be taken
++    void release(int32_t s) {
++        GGML_ASSERT(pending[s]);
++        pending[s] = 0;
++        n_pending--;
++        key_of[s]  = -1;
++        n_filled--;
++        move_head(s, 0);
++    }
++
++    // the slot maps and the slots agree, each slot is in one list once; for tests, nullptr if so
++    const char * check() const {
++        std::vector<uint8_t> in_list(n_slots, 0);
++        int32_t n_listed = 0;
++        for (int c = 0; c < n_class; ++c) {
++            int32_t p = -1;
++            for (int32_t s = head[c]; s >= 0; p = s, s = next[s]) {
++                if (s >= n_slots || in_list[s] || list_of[s] != c || prev[s] != p) {
++                    return "broken list";
++                }
++                in_list[s] = 1;
++                n_listed++;
++            }
++            if (tail[c] != p) {
++                return "broken tail";
++            }
++        }
++        if (n_listed != n_slots) {
++            return "slot not in a list";
++        }
++        int32_t n_key = 0;
++        int32_t n_pend = 0;
++        for (int32_t s = 0; s < n_slots; ++s) {
++            n_pend += pending[s];
++            if (key_of[s] < 0) {
++                if (pending[s]) {
++                    return "pending slot without a key";
++                }
++                continue;
++            }
++            n_key++;
++            const int32_t * slots = slot_map[key_layer(key_of[s])];
++            if (slots == nullptr) {
++                return "key of a layer of another group";
++            }
++            const int32_t at = slots[key_expert(key_of[s])];
++            if (pending[s] ? at == s : at != s) {
++                return pending[s] ? "slot map points at a pending slot" : "slot map does not point at its slot";
++            }
++        }
++        for (size_t il = 0; il < slot_map.size(); ++il) {
++            for (int32_t e = 0; slot_map[il] != nullptr && e < n_expert; ++e) {
++                const int32_t s = slot_map[il][e];
++                if (s < n_slots && (key_of[s] != make_key((int32_t) il, e) || pending[s])) {
++                    return "slot map points at a slot of another expert";
++                }
++            }
++        }
++        if (n_key != n_filled || n_pend != n_pending) {
++            return "wrong counts";
++        }
++        return nullptr;
++    }
++};
+diff --git a/src/llama-moe-cache-prefetch.h b/src/llama-moe-cache-prefetch.h
+new file mode 100644
+index 000000000..a2771e4da
+--- /dev/null
++++ b/src/llama-moe-cache-prefetch.h
+@@ -0,0 +1,520 @@
++#pragma once
++
++// Reads the experts that the next layer is guessed to select into free slots of the MoE cache while the device computes the
++// current layer (llama-moe-cache.cpp, "prefetch"). llama_moe_prefetcher reads and copies on its threads; moe_cache_prefetch
++// keeps the reservations in the slots of the lru, on the caller's thread. Apart from llama, so that tests can build it alone.
++
++#include "llama-moe-cache-lru.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#if defined(_WIN32)
++#include <malloc.h>
++#else
++#include <unistd.h>
++#endif
++
++struct llama_moe_prefetcher {
++    // one tensor of one expert: stride bytes at offs of the file, the first tiled of them go to dst
++    struct job {
++        int       fd;
++        size_t    offs;   // aligned
++        size_t    stride; // aligned, at least tiled
++        size_t    tiled;
++        int32_t   expert;
++        uint8_t * dst;
++        int32_t   slot;
++        int32_t   group;
++        int32_t   key;    // of the expert in the lru of the group
++        int32_t   layer;
++        int32_t   tensor; // for the fallback
++    };
++
++    // PENDING: queued, RUNNING: a worker has it, then one of the final states, which poll() reports once
++    enum state_t : uint8_t { PENDING, RUNNING, DONE, FAILED, DROPPED };
++
++    struct result {
++        job     j;
++        state_t state;
++    };
++
++    // reads the stride bytes of a job into buf, false if it can't
++    using read_t = std::function<bool(const job &, uint8_t * buf)>;
++    // writes the expert of a job whose read failed from another source, false if it can't either
++    using fallback_t = std::function<bool(const job &)>;
++
++    struct counters {
++        uint64_t bytes    = 0; // read
++        uint64_t n_failed = 0; // reads that failed, written by the fallback or FAILED
++        uint64_t n_late   = 0; // need() calls that waited
++        int64_t  t_need   = 0; // us waited in need()
++    };
++
++    llama_moe_prefetcher(int n_threads, size_t buf_size, size_t align, fallback_t fallback, read_t read = nullptr) :
++            buf_size(buf_size), fallback(std::move(fallback)), read(read ? std::move(read) : read_t(read_all)) {
++        for (int i = 0; i < n_threads; ++i) {
++            void * buf = nullptr;
++#if defined(_WIN32)
++            buf = _aligned_malloc(buf_size, align);
++#else
++            if (posix_memalign(&buf, align, buf_size) != 0) {
++                buf = nullptr;
++            }
++#endif
++            if (buf == nullptr) {
++                break;
++            }
++            bufs.push_back((uint8_t *) buf);
++        }
++        for (uint8_t * buf : bufs) {
++            workers.emplace_back([this, buf] { worker(buf); });
++        }
++    }
++
++    ~llama_moe_prefetcher() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (auto & t : workers) {
++            t.join();
++        }
++        for (uint8_t * buf : bufs) {
++#if defined(_WIN32)
++            _aligned_free(buf);
++#else
++            free(buf);
++#endif
++        }
++    }
++
++    llama_moe_prefetcher(const llama_moe_prefetcher &) = delete;
++    llama_moe_prefetcher & operator=(const llama_moe_prefetcher &) = delete;
++
++    bool ok() const { return !workers.empty(); }
++
++    // queue the jobs after those queued before, in their order
++    void issue(const std::vector<job> & js) {
++        if (js.empty()) {
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            for (const job & j : js) {
++                uint32_t i;
++                if (!free_ids.empty()) {
++                    i = free_ids.back();
++                    free_ids.pop_back();
++                } else {
++                    i = (uint32_t) entries.size();
++                    entries.emplace_back();
++                }
++                entries[i] = { j, PENDING, false, true };
++                queue.push_back(i);
++                n_live++;
++            }
++        }
++        cv_work.notify_all();
++    }
++
++    // wait for the jobs of these keys of the group, those not started yet go first; true if they were all read (or written by the
++    // fallback), false if one failed or was dropped before
++    bool need(int32_t group, const std::vector<int32_t> & keys) {
++        std::unique_lock<std::mutex> lock(mutex);
++        bool res = true;
++        size_t n_front = 0;
++        for (uint32_t i = 0; i < entries.size(); ++i) {
++            entry & en = entries[i];
++            if (!en.live || en.j.group != group || std::find(keys.begin(), keys.end(), en.j.key) == keys.end()) {
++                continue;
++            }
++            if (en.state == FAILED || en.state == DROPPED) {
++                res = false;
++            }
++            if (en.state != PENDING && en.state != RUNNING) {
++                continue;
++            }
++            en.wanted = true;
++            n_wait++;
++            if (en.state == PENDING) {
++                queue.erase(std::find(queue.begin(), queue.end(), i));
++                queue.insert(queue.begin() + n_front++, i);
++            }
++        }
++        if (n_wait > 0) {
++            cv_work.notify_all();
++            const auto t0 = std::chrono::steady_clock::now();
++            cv_done.wait(lock, [this] { return n_wait == 0; });
++            cnt.n_late++;
++            cnt.t_need += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++        }
++        for (const entry & en : entries) {
++            if (en.live && en.wanted) {
++                res = res && en.state == DONE;
++            }
++        }
++        for (entry & en : entries) {
++            en.wanted = false;
++        }
++        return res;
++    }
++
++    // drop the jobs of layer il (all layers if < 0) that are not started yet, without waiting for those that run; returns how many
++    size_t drop_pending(int32_t il) {
++        std::lock_guard<std::mutex> lock(mutex);
++        size_t n = 0;
++        for (auto it = queue.begin(); it != queue.end(); ) {
++            entry & en = entries[*it];
++            if (il >= 0 && en.j.layer != il) {
++                ++it;
++                continue;
++            }
++            en.state = DROPPED;
++            finished.push_back(*it);
++            it = queue.erase(it);
++            n++;
++        }
++        return n;
++    }
++
++    // the jobs that ended since the last call, each reported once, appended to res
++    void poll(std::vector<result> & res) {
++        std::lock_guard<std::mutex> lock(mutex);
++        for (uint32_t i : finished) {
++            entry & en = entries[i];
++            res.push_back({ en.j, en.state });
++            en.live = false;
++            free_ids.push_back(i);
++            n_live--;
++        }
++        finished.clear();
++    }
++
++    // drop what is not started and wait for what runs: on return no worker writes anything (poll() then reports them all)
++    void drain() {
++        drop_pending(-1);
++        std::unique_lock<std::mutex> lock(mutex);
++        cv_idle.wait(lock, [this] { return n_running == 0; });
++    }
++
++    // jobs not reported by poll() yet
++    size_t live() {
++        std::lock_guard<std::mutex> lock(mutex);
++        return n_live;
++    }
++
++    counters stats() {
++        std::lock_guard<std::mutex> lock(mutex);
++        return cnt;
++    }
++
++    static bool read_all(const job & j, uint8_t * buf) {
++#if defined(_WIN32)
++        (void) j;
++        (void) buf;
++        return false;
++#else
++        for (size_t done = 0; done < j.stride; ) {
++            const ssize_t n = pread(j.fd, buf + done, j.stride - done, (off_t) (j.offs + done));
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) {
++                return false;
++            }
++            done += (size_t) n;
++        }
++        return true;
++#endif
++    }
++
++private:
++    struct entry {
++        job     j;
++        state_t state;
++        bool    wanted;
++        bool    live; // not reported by poll() yet
++    };
++
++    void worker(uint8_t * buf) {
++        std::unique_lock<std::mutex> lock(mutex);
++        for (;;) {
++            cv_work.wait(lock, [this] { return stop || !queue.empty(); });
++            if (stop) {
++                return;
++            }
++            const uint32_t i = queue.front();
++            queue.pop_front();
++            entries[i].state = RUNNING;
++            const job j = entries[i].j;
++            n_running++;
++            lock.unlock();
++
++            bool res = j.stride <= buf_size && j.tiled <= j.stride && read(j, buf);
++            if (res) {
++                memcpy(j.dst, buf, j.tiled);
++            }
++            const bool fell_back = !res && fallback && fallback(j);
++
++            lock.lock();
++            entry & en = entries[i];
++            en.state = res || fell_back ? DONE : FAILED;
++            n_running--;
++            if (res) {
++                cnt.bytes += j.stride;
++            } else {
++                cnt.n_failed++;
++            }
++            finished.push_back(i);
++            if (en.wanted && --n_wait == 0) {
++                cv_done.notify_all();
++            }
++            if (n_running == 0) {
++                cv_idle.notify_all();
++            }
++        }
++    }
++
++    const size_t     buf_size;
++    const fallback_t fallback;
++    const read_t     read;
++
++    std::vector<uint8_t *>   bufs;
++    std::vector<std::thread> workers;
++    std::mutex mutex;
++    std::condition_variable cv_work;
++    std::condition_variable cv_done;
++    std::condition_variable cv_idle;
++
++    std::vector<entry>    entries;  // by id, reused once poll() reported them
++    std::vector<uint32_t> free_ids;
++    std::deque<uint32_t>  queue;    // ids of the PENDING jobs, in the order they run
++    std::vector<uint32_t> finished; // ids of the jobs that ended, for poll()
++    counters cnt;
++    size_t n_wait    = 0; // wanted jobs not ended
++    size_t n_running = 0;
++    size_t n_live    = 0;
++    bool   stop      = false;
++};
++
++// The guesses of the next layer in the slots of the lru of each group, on the thread that plans (llama-moe-cache.cpp, copy):
++// - guess(), after plan(il_cur): the guessed experts of layer il that are neither cached nor reserved get a slot
++//   (moe_cache_lru::reserve), and their reads are queued in the order of the guesses;
++// - resolve(), before plan(il): the guesses that it selects are waited for and committed, so that plan counts them hits; the others
++//   are dropped if not started (the slot is released), committed as cold entries if read, and left pending if being read. Guesses
++//   of other layers, whose lookup did not come, are resolved as not selected;
++// - collect(): the reads that ended; the guesses of layers already looked up are committed (cold) or released (a part was
++//   dropped or failed);
++// - drain(): on return nothing reads or writes any more and every reserved slot is released, for the paths that empty or
++//   overwrite the slots.
++// A slot map points at a slot only once all of its writes are done, and a reserved slot is no victim: no graph reads a slot being
++// written, as long as each guess() follows the plan() of the layer that the device computes meanwhile
++struct moe_cache_prefetch {
++    struct reservation {
++        int32_t group;
++        int32_t layer;
++        int32_t expert;
++        int32_t slot;
++        int32_t n_jobs;   // not ended
++        int32_t n_read;   // jobs that ran
++        bool    bad;      // a job failed or was dropped: the slot is released once the others ended
++        bool    resolved; // its layer was looked up: committed or released as soon as its jobs ended
++        bool    selected; // by its layer
++    };
++
++    struct counters {
++        uint64_t issued    = 0; // guesses read or queued
++        uint64_t used      = 0; // selected by their layer, committed before its plan
++        uint64_t wasted    = 0; // not used, read at least in part
++        uint64_t dropped   = 0; // not selected, never started
++        uint64_t abandoned = 0; // not selected and still being read when their layer was looked up
++    };
++
++    using job         = llama_moe_prefetcher::job;
++    // appends the reads of expert e of layer il into slot s of group ig: fd, offs, stride, tiled, dst and tensor (guess sets the rest)
++    using make_jobs_t = std::function<void(int32_t group, int32_t il, int32_t e, int32_t slot, std::vector<job> & jobs)>;
++
++    std::vector<moe_cache_lru *> lrus; // [group]
++    llama_moe_prefetcher * pf = nullptr;
++    std::vector<reservation> resv;
++    counters cnt;
++
++    // the guesses pred (best first) of layer il of group ig, after plan(il_cur): up to budget of the first k that are neither cached
++    // nor reserved; returns how many were issued
++    int32_t guess(int32_t il_cur, int32_t ig, int32_t il, const int32_t * pred, int32_t k, int32_t budget, const make_jobs_t & make_jobs) {
++        moe_cache_lru & lru = *lrus[ig];
++        jobs.clear();
++        int32_t n = 0;
++        for (int32_t i = 0; i < k && n < budget; ++i) {
++            const int32_t e = pred[i];
++            if (e < 0 || e >= lru.n_expert || lru.cached(il, e) || find(ig, il, e) != nullptr) {
++                continue;
++            }
++            const int32_t s  = lru.reserve(il_cur, il, e);
++            const size_t  n0 = jobs.size();
++            make_jobs(ig, il, e, s, jobs);
++            GGML_ASSERT(jobs.size() > n0);
++            for (size_t j = n0; j < jobs.size(); ++j) {
++                jobs[j].expert = e;
++                jobs[j].slot   = s;
++                jobs[j].group  = ig;
++                jobs[j].key    = lru.make_key(il, e);
++                jobs[j].layer  = il;
++            }
++            resv.push_back({ ig, il, e, s, (int32_t) (jobs.size() - n0), 0, false, false, false });
++            n++;
++        }
++        cnt.issued += n;
++        pf->issue(jobs);
++        return n;
++    }
++
++    // layer il of group ig selects ids: before its plan()
++    void resolve(int32_t ig, int32_t il, const int32_t * ids, size_t n_ids) {
++        keys.clear();
++        now.clear();
++        for (size_t i = 0; i < resv.size(); ++i) {
++            reservation & r = resv[i];
++            if (r.resolved) {
++                continue;
++            }
++            r.resolved = true;
++            r.selected = r.group == ig && r.layer == il && std::find(ids, ids + n_ids, r.expert) != ids + n_ids;
++            if (r.selected) {
++                keys.push_back(lrus[ig]->make_key(il, r.expert));
++            }
++            now.push_back(i);
++        }
++        if (!keys.empty()) {
++            pf->need(ig, keys);
++        }
++        // the queue holds no other jobs: guess() comes after this
++        pf->drop_pending(-1);
++        take();
++        for (size_t i : now) {
++            cnt.abandoned += resv[i].n_jobs > 0;
++        }
++        finish();
++    }
++
++    // commit or release the guesses of the layers looked up whose reads ended
++    void collect() {
++        take();
++        finish();
++    }
++
++    // nothing reads or writes any more on return, all reserved slots are released
++    void drain() {
++        if (pf == nullptr) {
++            return;
++        }
++        pf->drain();
++        take();
++        for (const reservation & r : resv) {
++            GGML_ASSERT(r.n_jobs == 0);
++            lrus[r.group]->release(r.slot);
++            count(r, false);
++        }
++        resv.clear();
++    }
++
++    reservation * find(int32_t ig, int32_t il, int32_t e) {
++        for (reservation & r : resv) {
++            if (r.group == ig && r.layer == il && r.expert == e) {
++                return &r;
++            }
++        }
++        return nullptr;
++    }
++
++    // the reservations and the pending slots agree; for tests, nullptr if so
++    const char * check() const {
++        int32_t n_pending = 0;
++        for (const moe_cache_lru * lru : lrus) {
++            n_pending += lru != nullptr ? lru->n_pending : 0;
++        }
++        if (n_pending != (int32_t) resv.size()) {
++            return "pending slots without a reservation";
++        }
++        for (size_t i = 0; i < resv.size(); ++i) {
++            const reservation & r = resv[i];
++            const moe_cache_lru & lru = *lrus[r.group];
++            if (!lru.pending[r.slot] || lru.key_of[r.slot] != lru.make_key(r.layer, r.expert)) {
++                return "reservation of a slot that is not pending for it";
++            }
++            for (size_t j = 0; j < i; ++j) {
++                if (resv[j].group == r.group && resv[j].slot == r.slot) {
++                    return "slot reserved twice";
++                }
++            }
++        }
++        return nullptr;
++    }
++
++private:
++    std::vector<job> jobs;
++    std::vector<int32_t> keys;
++    std::vector<size_t> now;
++    std::vector<llama_moe_prefetcher::result> results;
++
++    // commit or release the reservations of the layers looked up whose jobs all ended
++    void finish() {
++        for (size_t i = 0; i < resv.size(); ) {
++            reservation & r = resv[i];
++            if (!r.resolved || r.n_jobs > 0) {
++                ++i;
++                continue;
++            }
++            moe_cache_lru & lru = *lrus[r.group];
++            bool committed = false;
++            if (r.bad) {
++                lru.release(r.slot);
++            } else {
++                committed = lru.commit(r.slot);
++            }
++            count(r, committed);
++            resv[i] = resv.back();
++            resv.pop_back();
++        }
++    }
++
++    // the jobs that ended
++    void take() {
++        results.clear();
++        pf->poll(results);
++        for (const auto & res : results) {
++            reservation * r = nullptr;
++            for (reservation & o : resv) {
++                if (o.group == res.j.group && o.slot == res.j.slot) {
++                    r = &o;
++                }
++            }
++            GGML_ASSERT(r != nullptr && r->n_jobs > 0);
++            r->n_jobs--;
++            r->n_read += res.state == llama_moe_prefetcher::DONE || res.state == llama_moe_prefetcher::FAILED;
++            r->bad     = r->bad || res.state != llama_moe_prefetcher::DONE;
++        }
++    }
++
++    void count(const reservation & r, bool committed) {
++        if (r.selected && committed) {
++            cnt.used++;
++        } else if (r.n_read > 0) {
++            cnt.wasted++;
++        } else {
++            cnt.dropped++;
++        }
++    }
++};
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index d1613f049..07b4c61c1 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -7,6 +7,8 @@
+ #include "llama-mmap.h"
+ #include "llama-moe-cache-io.h"
+ #include "llama-moe-cache-load.h"
++#include "llama-moe-cache-lru.h"
++#include "llama-moe-cache-prefetch.h"
+ #include "llama-moe-cache-place.h"
+ #include "llama-moe-predict.h"
+ #include "llama-model.h"
+@@ -52,321 +54,6 @@
+ 
+ namespace {
+ 
+-// ClassLRU: one LRU list per frequency class, over the experts of a group of layers
+-// slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
+-// CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
+-// class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
+-// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+-struct moe_cache_lru {
+-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+-    static constexpr float crf_half_life = 128.0f; // tokens
+-    static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
+-
+-    int32_t n_expert = 0;
+-    int32_t n_slots  = 0;
+-    int32_t empty    = 0; // slot of the experts that are not cached
+-
+-    // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
+-    // the experts computed on the CPU read zero slots after the cached ones on the device
+-    std::vector<int32_t *> slot_map;
+-    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
+-
+-    // one LRU list per class, the head is the least recently used end
+-    std::vector<int32_t> prev;    // [n_slots] -1 at the ends
+-    std::vector<int32_t> next;    // [n_slots]
+-    int32_t head[n_class];
+-    int32_t tail[n_class];
+-    std::vector<int8_t>  list_of; // [n_slots] class list of the slot
+-    int32_t n_filled = 0;         // slots that hold an expert
+-
+-    std::vector<float>   crf;      // [n_layer*n_expert]
+-    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
+-    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
+-
+-    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
+-    uint32_t seen_gen = 0;
+-    std::vector<int32_t> uniq;  // the distinct selected experts
+-    std::vector<int32_t> misses;
+-    std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+-
+-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+-        this->n_expert = n_expert;
+-        slot_map.assign(n_layer, nullptr);
+-        crf.assign((size_t) n_layer*n_expert, 0.0f);
+-        last_use.assign((size_t) n_layer*n_expert, -1);
+-        clock.assign(n_layer, 0);
+-        seen.assign(n_expert, 0);
+-        reset_slots(n_slots);
+-    }
+-
+-    // empty all slots, keep the use statistics of the experts
+-    // the caller sets the slot maps to the new empty value
+-    void reset_slots(int32_t n_slots) {
+-        this->n_slots = n_slots;
+-        this->empty   = n_slots;
+-        key_of.assign(n_slots, -1);
+-        prev.resize(n_slots);
+-        next.resize(n_slots);
+-        for (int32_t s = 0; s < n_slots; ++s) {
+-            prev[s] = s - 1;
+-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+-        }
+-        for (int c = 0; c < n_class; ++c) {
+-            head[c] = -1;
+-            tail[c] = -1;
+-        }
+-        head[0] = 0;
+-        tail[0] = n_slots - 1;
+-        list_of.assign(n_slots, 0);
+-        n_filled = 0;
+-    }
+-
+-    // forget the cached experts and empty the slot maps, their use counts stay
+-    void clear() {
+-        reset_slots(n_slots);
+-        for (int32_t * slots : slot_map) {
+-            if (slots != nullptr) {
+-                std::fill(slots, slots + n_expert, empty);
+-            }
+-        }
+-    }
+-
+-    // move slot s to the most recently used end of list c
+-    void move(int32_t s, int c) {
+-        const int from = list_of[s];
+-        if (from == c && s == tail[from]) {
+-            return;
+-        }
+-        if (prev[s] >= 0) {
+-            next[prev[s]] = next[s];
+-        } else {
+-            head[from] = next[s];
+-        }
+-        if (next[s] >= 0) {
+-            prev[next[s]] = prev[s];
+-        } else {
+-            tail[from] = prev[s];
+-        }
+-
+-        prev[s] = tail[c];
+-        next[s] = -1;
+-        if (tail[c] >= 0) {
+-            next[tail[c]] = s;
+-        } else {
+-            head[c] = s;
+-        }
+-        tail[c] = s;
+-        list_of[s] = c;
+-    }
+-
+-    // key = index of an expert of a layer in crf and last_use
+-    int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
+-    int32_t key_layer (int32_t key) const { return key / n_expert; }
+-    int32_t key_expert(int32_t key) const { return key % n_expert; }
+-
+-    // for a CRF >= 1, as after use(): log2 is >= 0 and the cast is the floor
+-    static int class_of_crf(float x) {
+-        return std::min(n_class - 1, (int) std::log2(x));
+-    }
+-
+-    int class_of(int32_t key) const {
+-        return class_of_crf(crf[key]);
+-    }
+-
+-    // the decay of a CRF after d tokens
+-    static float decay(int64_t d) {
+-        return std::exp2(-d/crf_half_life);
+-    }
+-
+-    // an unused key gets 1 because crf[key] is 0 prior to first use
+-    // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
+-    void use(int32_t il, int32_t key) {
+-        crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
+-        last_use[key] = clock[il];
+-    }
+-
+-    // decay() for d < n_decay, then the least CRF of each class: the device reads them, its exp2 and log2 round differently
+-    static std::vector<float> device_tables() {
+-        std::vector<float> res(n_decay + n_class);
+-        for (int d = 0; d < n_decay; ++d) {
+-            res[d] = decay(d);
+-        }
+-        // log2 rounds up to c for some CRF below 2^c, so search for the least CRF of class c among the floats in [1, 2^n_class]
+-        auto bits  = [](float x)    { uint32_t u; memcpy(&u, &x, sizeof(u)); return u; };
+-        auto value = [](uint32_t u) { float x;    memcpy(&x, &u, sizeof(x)); return x; };
+-        res[n_decay] = 0.0f;
+-        for (int c = 1; c < n_class; ++c) {
+-            uint32_t lo = bits(1.0f); // class < c
+-            uint32_t hi = bits(std::ldexp(1.0f, n_class)); // class >= c
+-            while (hi - lo > 1) {
+-                const uint32_t mid = lo + (hi - lo)/2;
+-                (class_of_crf(value(mid)) >= c ? hi : lo) = mid;
+-            }
+-            res[n_decay + c] = value(hi);
+-        }
+-        GGML_ASSERT(std::fma(std::ldexp(1.0f, n_class), decay(n_decay), 1.0f) == 1.0f);
+-        return res;
+-    }
+-
+-    // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
+-    bool is_selected(int32_t il, int32_t key) const {
+-        if (key < 0) {
+-            return false; // unused slot
+-        }
+-        if (key_layer(key) != il) {
+-            return false; // seen is per expert index, an expert of another layer can have the same index
+-        }
+-        return seen[key_expert(key)] == seen_gen;
+-    }
+-
+-    // the least recently used slot of list c that this plan() does not select, -1 if none
+-    int32_t candidate(int c, int32_t il) const {
+-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
+-            if (!is_selected(il, key_of[s])) {
+-                return s;
+-            }
+-        }
+-        return -1;
+-    }
+-
+-    int32_t victim(int32_t il) const {
+-        int32_t res = -1;
+-        double res_score = -1.0;
+-        for (int c = 0; c < n_class; ++c) {
+-            const int32_t s = candidate(c, il);
+-            if (s < 0) {
+-                continue;
+-            }
+-            const int32_t key = key_of[s];
+-            if (key < 0) {
+-                return s; // unused slot
+-            }
+-            const int64_t age   = clock[key_layer(key)] - last_use[key];
+-            const double  score = std::ldexp((double) age, -c); // age/2^class
+-            if (score > res_score) {
+-                res       = s;
+-                res_score = score;
+-            }
+-        }
+-        if (res < 0) {
+-            GGML_ABORT("no MoE cache victim");
+-        }
+-        return res;
+-    }
+-
+-    struct fill {
+-        int32_t expert;
+-        int32_t slot;
+-    };
+-
+-    // give a slot to each expert selected by ids (n_tokens tokens) in layer il
+-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
+-    // a zero slot is used at most once per token, a miss that does not get one is cached instead
+-    // returns false if the ids select more distinct experts than there are slots
+-    template <typename F>
+-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+-        fills.clear();
+-        cpu.clear();
+-        n_hit = 0;
+-
+-        if (++seen_gen == 0) {
+-            std::fill(seen.begin(), seen.end(), 0);
+-            seen_gen = 1;
+-        }
+-        uniq.clear();
+-        for (size_t i = 0; i < n_ids; ++i) {
+-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+-            if (seen[ids[i]] != seen_gen) {
+-                seen[ids[i]] = seen_gen;
+-                uniq.push_back(ids[i]);
+-            }
+-        }
+-        if (uniq.size() > (size_t) n_slots) {
+-            return false;
+-        }
+-
+-        int32_t * slots = slot_map[il];
+-
+-        // update the CRF of all selected experts and promote hits before choosing victims for misses
+-        misses.clear();
+-        for (int32_t e : uniq) {
+-            const int32_t key = make_key(il, e);
+-            use(il, key);
+-            if (slots[e] < n_slots) {
+-                move(slots[e], class_of(key));
+-                n_hit++;
+-            } else {
+-                misses.push_back(e);
+-            }
+-        }
+-
+-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
+-        // all misses are used at the same clock, so their CRF compare without decay
+-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
+-        if (n_c > 0) {
+-            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+-                const float crf_a = crf[make_key(il, a)];
+-                const float crf_b = crf[make_key(il, b)];
+-                return crf_a != crf_b ? crf_a < crf_b : a < b;
+-            });
+-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
+-            token_zero.assign(n_tokens, 0);
+-            size_t n_keep = n_c;
+-            for (size_t i = 0; i < n_keep; ) {
+-                const int32_t e = misses[i];
+-                uint64_t used = 0;
+-                for (int64_t it = 0; it < n_tokens; ++it) {
+-                    for (int32_t k = 0; k < n_used; ++k) {
+-                        if (ids[it*n_used + k] == e) {
+-                            used |= token_zero[it];
+-                        }
+-                    }
+-                }
+-                int32_t z = 0;
+-                while (z < 64 && (used >> z & 1)) {
+-                    z++;
+-                }
+-                if (z >= n_zero) {
+-                    std::swap(misses[i], misses[--n_keep]);
+-                    continue;
+-                }
+-                for (int64_t it = 0; it < n_tokens; ++it) {
+-                    for (int32_t k = 0; k < n_used; ++k) {
+-                        if (ids[it*n_used + k] == e) {
+-                            token_zero[it] |= 1ull << z;
+-                        }
+-                    }
+-                }
+-                slots[e] = n_slots + z;
+-                cpu.push_back({ e, n_slots + z });
+-                i++;
+-            }
+-            misses.erase(misses.begin(), misses.begin() + n_keep);
+-        }
+-
+-        // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
+-        // so consecutive experts often get consecutive slots and one upload
+-        std::sort(misses.begin(), misses.end());
+-        for (int32_t e : misses) {
+-            const int32_t s = victim(il);
+-            if (key_of[s] >= 0) {
+-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+-            } else {
+-                n_filled++;
+-            }
+-            const int32_t key = make_key(il, e);
+-            key_of[s] = key;
+-            slots[e]  = s;
+-            move(s, class_of(key));
+-            fills.push_back({ e, s });
+-        }
+-        clock[il] += n_tokens;
+-        return true;
+-    }
+-};
+-
+ using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
+ 
+ // gate, up, down or gate_up, down
+@@ -1622,6 +1309,24 @@ struct llama_moe_cache::impl {
+         bool ok = false;
+     } spare;
+ 
++    // LLAMA_MOE_CACHE_PREFETCH=1: in one-token ubatches, the experts that the next layer is predicted to select (LLAMA_MOE_PREDICT, see
++    // predict, which it turns on) and that are not cached are read into reserved slots while the device computes the current layer
++    // (llama-moe-cache-prefetch.h): up to LLAMA_MOE_PREFETCH_BUDGET (3) of the first LLAMA_MOE_PREFETCH_K (8) predicted, in their
++    // order, by LLAMA_MOE_PREFETCH_THREADS (4) threads. The next layer's copy waits for those it selects. It needs what the large
++    // batches need: pre-tiled experts that the device takes while it computes
++    struct prefetch_state {
++        bool    ok     = false;
++        int32_t k      = 8;
++        int32_t budget = 3;
++        std::unique_ptr<llama_moe_prefetcher> pf;
++        moe_cache_prefetch pfx;               // the reservations, lrus: the main group, the spare group
++        std::vector<uint8_t *> banks[2];      // [group of pfx][tensor] slot 0 of the bank, taken at its first prefetch
++        size_t  n_steps  = 0;                 // one-token copies
++        size_t  n_hits   = 0;                 // of their selected experts
++        size_t  n_misses = 0;
++        int64_t t_host   = 0;                 // us in the prefetch's part of these copies, need() included
++    } prefetch;
++
+     static constexpr int32_t large_run = 4;   // consecutive experts per read
+     static constexpr int32_t large_min = 192; // tokens, fewer do not use most experts: one expert per read
+ 
+@@ -2236,6 +1941,7 @@ struct llama_moe_cache::impl {
+         // after init_dev, which decides where the groups are looked up
+         if (try_large) {
+             init_large();
++            init_prefetch();
+         }
+ 
+         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+@@ -2330,6 +2036,90 @@ struct llama_moe_cache::impl {
+ #endif
+     }
+ 
++    // see prefetch_state, after init_large
++    void init_prefetch() {
++#if defined(__linux__)
++        auto env_int = [](const char * name, int def) {
++            const char * e = getenv(name);
++            return e != nullptr && *e != '\0' ? atoi(e) : def;
++        };
++        if (env_int("LLAMA_MOE_CACHE_PREFETCH", 0) == 0) {
++            return;
++        }
++        const char * why = nullptr;
++        if (!large.ok) {
++            why = "it needs what the large batches on the device need (see above)";
++        }
++        for (size_t il = 0; il < layers.size() && why == nullptr; ++il) {
++            if (layers[il].ig >= 0 && layers[il].phys_il != (int32_t) il) {
++                why = "some layers share their experts";
++            }
++        }
++        const int n_threads = std::clamp(env_int("LLAMA_MOE_PREFETCH_THREADS", 4), 1, 16);
++        size_t stride_max = 0;
++        for (const auto & tl : large.tiles) {
++            for (const auto * te : tl) {
++                stride_max = std::max(stride_max, te->stride);
++            }
++        }
++        if (why == nullptr) {
++            prefetch.k      = std::clamp(env_int("LLAMA_MOE_PREFETCH_K", 8), 1, (int) predict::k);
++            prefetch.budget = std::clamp(env_int("LLAMA_MOE_PREFETCH_BUDGET", 3), 0, prefetch.k);
++            prefetch.pf = std::make_unique<llama_moe_prefetcher>(n_threads, stride_max, reader->tiles_align,
++                [this](const llama_moe_prefetcher::job & j) {
++                    // from the model file then, tiled here, as the large batches' loader does
++                    const ggml_tensor * w = layers[j.tensor/8].experts[j.tensor%8];
++                    return reader->pretile(w->type, w->ne[0], w->ne[1], (const uint8_t *) w->data + j.expert*w->nb[2], j.dst) == j.tiled;
++                });
++            if (!prefetch.pf->ok()) {
++                why = "no memory for the reads";
++            }
++        }
++        if (why != nullptr) {
++            prefetch.pf.reset();
++            LLAMA_LOG_WARN("%s: no expert is prefetched: %s\n", __func__, why);
++            return;
++        }
++        prefetch.pfx.pf   = prefetch.pf.get();
++        prefetch.pfx.lrus = { &groups[0].lru, &spare.g.lru };
++        prefetch.ok = true;
++        LLAMA_LOG_INFO("%s: in one-token ubatches up to %d of the first %d experts predicted for the next layer are read ahead, by %d threads\n",
++            __func__, prefetch.budget, prefetch.k, n_threads);
++#endif
++    }
++
++    // the group of pfx that g is (see prefetch_state)
++    int32_t prefetch_group(const group & g) const {
++        return &g == &spare.g ? 1 : 0;
++    }
++
++    // nothing writes for a prefetch on return and no slot is reserved: before the slots are emptied or their memory is used otherwise
++    void prefetch_drain() {
++        if (prefetch.ok) {
++            prefetch.pfx.drain();
++        }
++    }
++
++#if defined(__linux__)
++    // the reads of expert e of layer il into slot s of group ig of pfx, one per tensor, as the large batches read them
++    void prefetch_jobs(ggml_backend_t backend, int32_t ig, int32_t il, int32_t e, int32_t s, std::vector<llama_moe_prefetcher::job> & jobs) {
++        std::vector<uint8_t *> & banks = prefetch.banks[ig];
++        if (banks.empty()) {
++            // as copy_large does: the spare banks are tiled from the start (see spare_on), the main ones are after their check
++            const auto & st = reader->stages.at(backend);
++            for (ggml_tensor * bank : (ig == 1 ? spare.g : groups[0]).banks) {
++                uint8_t * data = (uint8_t *) st.tiled_slice_data(bank, 0);
++                GGML_ASSERT(data != nullptr && "the bank of the MoE cache does not take pre-tiled experts after its check");
++                banks.push_back(data);
++            }
++        }
++        for (size_t ip = 0; ip < banks.size(); ++ip) {
++            const auto & te = *large.tiles[il][ip];
++            jobs.push_back({ te.fd, te.offs + e*te.stride, te.stride, te.tiled, e, banks[ip] + (size_t) s*te.tiled, s, ig, -1, il, (int32_t) (il*8 + ip) });
++        }
++    }
++#endif
++
+ #if defined(__linux__)
+     // the reads that put layer il into a half of the bank
+     std::vector<llama_moe_layer_loader::job> large_jobs(const group & g, int32_t il, int32_t half, int32_t run) const {
+@@ -2361,6 +2151,8 @@ struct llama_moe_cache::impl {
+             }
+         }
+         if (!large.active) {
++            // the bank holds layers from now on, the spare banks are overwritten
++            prefetch_drain();
+             g.lru.clear();
+             spare_clear();
+             large.active = true;
+@@ -2422,6 +2214,7 @@ struct llama_moe_cache::impl {
+     void leave_large() {
+ #if defined(__linux__)
+         if (large.active) {
++            prefetch_drain();
+             large.loader->cancel();
+             large.active = false;
+         }
+@@ -2447,6 +2240,7 @@ struct llama_moe_cache::impl {
+     // a graph other than that of a small ubatch used the compute buffer: the spare slots are empty
+     void spare_clear() {
+         if (spare.ok) {
++            prefetch_drain();
+             spare.g.lru.clear();
+         }
+     }
+@@ -2456,6 +2250,8 @@ struct llama_moe_cache::impl {
+         if (!spare.ok) {
+             return;
+         }
++        prefetch_drain();
++        prefetch.banks[1].clear(); // the spare banks are freed or move
+         ggml_backend_synchronize(devices[groups[0].id].backend);
+         group & g = groups[0];
+         for (int32_t il : spare.g.layers) {
+@@ -2473,6 +2269,7 @@ struct llama_moe_cache::impl {
+     // after the plan of the largest small graph: lend what it leaves of the compute buffer
+     void spare_on(ggml_backend_sched_t sched, const std::vector<size_t> & plan_min) {
+         spare_off();
++        prefetch_drain(); // the main group is emptied below
+         ggml_backend_t backend = spare_backend();
+         if (backend == nullptr) {
+             return;
+@@ -2716,8 +2513,10 @@ struct llama_moe_cache::impl {
+         if (hp.threadpool != nullptr) {
+             hp.threadpool_free(hp.threadpool);
+         }
++        prefetch_drain();
+         leave_large(); // nothing writes to the bank from here on
+         log_stats();
++        prefetch.pf.reset();
+ #if defined(__linux__)
+         large.loader.reset(); // its threads use the bank and the reader, which are destroyed before it
+ #endif
+@@ -3558,6 +3357,15 @@ struct llama_moe_cache::impl {
+             l.cpu_acc = acc & 0xffff;
+             return (size_t) (acc >> 16);
+         };
++        // the prefetches that ended are committed, and this layer's guesses resolved before its plan: those it selects are waited
++        // for and become hits (see prefetch_state)
++        if (prefetch.ok) {
++            const int64_t t0 = ggml_time_us();
++            prefetch.pfx.collect();
++            prefetch.pfx.resolve(prefetch_group(g), pil, ids.data(), ids.size());
++            prefetch.t_host += ggml_time_us() - t0;
++        }
++
+         size_t n_hit = 0;
+         if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -3632,6 +3440,36 @@ struct llama_moe_cache::impl {
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
+ 
++#if defined(__linux__)
++        // the next layer's predicted experts that are not cached are read while the device computes this one, into slots that this
++        // layer's selection does not use: the plan above is the last one before the device reads them
++        if (prefetch.ok && n_tokens == 1) {
++            prefetch.n_steps++;
++            prefetch.n_hits   += n_hit;
++            prefetch.n_misses += fills.size() + cpu.size();
++            const int32_t il_next = pnext ? pnext->il : -1;
++            if (il_next == il + 1 && il_next < (int32_t) layers.size() && layers[il_next].ig >= 0 && prefetch.budget > 0 && !has_cpu) {
++                const int64_t t0 = ggml_time_us();
++                const layer & ln = layers[il_next];
++                group & gn = ln.spare ? spare.g : groups[ln.ig];
++                GGML_ASSERT(&gn == &spare.g || &gn == &groups[0]);
++                prefetch.pfx.guess(pil, prefetch_group(gn), il_next, pnext_ids.data(), std::min(prefetch.k, pnext_n), prefetch.budget,
++                    [&](int32_t ig, int32_t il_j, int32_t e, int32_t s, std::vector<llama_moe_prefetcher::job> & jobs) {
++                        prefetch_jobs(backend, ig, il_j, e, s, jobs);
++                    });
++#ifndef NDEBUG
++                // no slot of this layer's selection, which the device reads from now on, is being written
++                const int32_t * slots = (const int32_t *) l.slot_map->data;
++                for (int32_t e : ids) {
++                    GGML_ASSERT(slots[e] < g.n_slots && !g.lru.pending[slots[e]]);
++                }
++                GGML_ASSERT(g.lru.check() == nullptr && gn.lru.check() == nullptr && prefetch.pfx.check() == nullptr);
++#endif
++                prefetch.t_host += ggml_time_us() - t0;
++            }
++        }
++#endif
++
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+ 
+@@ -3679,6 +3517,7 @@ struct llama_moe_cache::impl {
+ 
+     // point the slot maps of layers ils to the empty slot of group g, and clear their CPU maps
+     void reset_layers(group & g, const std::vector<int32_t> & ils) {
++        prefetch_drain();
+         for (int32_t il : ils) {
+             layer & l = layers[il];
+             int32_t * slots = (int32_t *) l.slot_map->data;
+@@ -3697,6 +3536,7 @@ struct llama_moe_cache::impl {
+ 
+     // empty the slots of group g
+     void reset_group(group & g) {
++        prefetch_drain();
+         g.lru.reset_slots(g.n_slots);
+         reset_layers(g, g.layers);
+     }
+@@ -3832,6 +3672,9 @@ struct llama_moe_cache::impl {
+     // the banks are the first leafs of the graphs of small ubatches, so the graph allocator puts them at the start of the compute buffer
+     // as outputs they are not overwritten within a graph, so they keep the experts from one small graph to the next
+     void build_borrow(const llm_graph_context & g, bool decoder) {
++        // the reads ahead that the last layers did not select may still run when the next graph is made, which may use the memory of the
++        // spare banks (a large batch) or another compute buffer: none writes from here on
++        prefetch_drain();
+         borrow_build = nullptr;
+         spare_build  = spare.ok && g.ubatch.n_tokens <= max_batch;
+         if (!borrow_active()) {
+@@ -3958,6 +3801,17 @@ struct llama_moe_cache::impl {
+         if (reader) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+         }
++        if (prefetch.ok && prefetch.n_steps > 0) {
++            const auto & c = prefetch.pfx.cnt;
++            const auto   s = prefetch.pf->stats();
++            const double n = (double) prefetch.n_steps;
++            LLAMA_LOG_INFO("llama_moe_cache: prefetch: %zu one-token steps, hit rate = %.2f%% (%.2f misses a step); %.2f experts read ahead a step: "
++                "%.2f used, %.2f wasted, %.2f dropped unread (%.2f still being read at their layer); late %.3f a step, waited %.2f s for them, "
++                "%.2f s on the host in all, %.2f MiB read%s\n",
++                prefetch.n_steps, 100.0*prefetch.n_hits/std::max<size_t>(1, prefetch.n_hits + prefetch.n_misses), prefetch.n_misses/n,
++                c.issued/n, c.used/n, c.wasted/n, c.dropped/n, c.abandoned/n, s.n_late/n, s.t_need/1e6, prefetch.t_host/1e6,
++                s.bytes/1024.0/1024.0, s.n_failed > 0 ? ", some reads failed and took the experts from the model file" : "");
++        }
+         if (!pred.st.layers.empty()) {
+             char buf[256];
+             llama_moe_predict_stats::format(pred.st.total(), pred.st.tokens(), buf, sizeof(buf));
+@@ -4327,6 +4181,7 @@ bool llama_moe_cache::borrow_active() const {
+ }
+ 
+ void llama_moe_cache::borrow_invalidate() {
++    pimpl->prefetch_drain();
+     for (auto & d : pimpl->devices) {
+         d.borrow.buf = nullptr;
+     }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3332702f7..8fc30a5d7 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -560,10 +560,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     // LLAMA_MOE_PREDICT=1: in a decode step each MoE layer also predicts the experts of the next one, ahead of its own lookup so
+-    // that the prediction joins the split of its router (log only, see llama_moe_cache::register_predict)
++    // that the prediction joins the split of its router (see llama_moe_cache::register_predict). LLAMA_MOE_CACHE_PREFETCH=1 reads ahead
++    // the experts it predicts and turns it on
+     static const bool moe_predict_env = [] {
+-        const char * e = getenv("LLAMA_MOE_PREDICT");
+-        return e != nullptr && atoi(e) != 0;
++        for (const char * name : { "LLAMA_MOE_PREDICT", "LLAMA_MOE_CACHE_PREFETCH" }) {
++            const char * e = getenv(name);
++            if (e != nullptr && atoi(e) != 0) {
++                return true;
++            }
++        }
++        return false;
+     }();
+     const bool moe_predict = moe_predict_env && n_tokens == 1;
+ 

@@ -248,3 +248,25 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   `src/llama-moe-predict.h` (header only).
   - Host test `tests/moe/predict_test.cpp`. PC: greedy text identical on and off, 5,411 -> 5,957 decode nodes (+14 a
     layer, prompts unchanged), and the 1,131 predictions of 29 tokens equal the measurement's CPU P2 (kind 2) exactly.
+- `0015-npu-moe-prefetch.patch`: reads ahead the experts that 0014 predicts (`LLAMA_MOE_CACHE_PREFETCH=1`, default off:
+  off is the cache of before; on turns `LLAMA_MOE_PREDICT` on). In a one-token ubatch, after `copy(N)`'s plan and
+  demand reads, up to `LLAMA_MOE_PREFETCH_BUDGET` (3) of the first `LLAMA_MOE_PREFETCH_K` (8) experts predicted for
+  layer N+1 that are neither cached nor reserved get a reserved slot and their reads (one per tensor, from the model
+  file as the large batches read them) go to `LLAMA_MOE_PREFETCH_THREADS` (4) threads that write the bank while the NPU
+  computes layer N. `copy(N+1)` first commits what ended, then, before its plan, waits for the guesses it selects (hits
+  then), drops those not started, keeps a read guess as a cold entry and leaves one being read pending until it ends.
+  - A reserved slot is pending (`moe_cache_lru`, now in `src/llama-moe-cache-lru.h`): taken by `victim()` right after
+    `plan(N)`, so never a slot that layer N's split reads; at the cold end of class 0 without a use, so wrong guesses
+    recycle the same cold slots; no slot map points at it, and nothing takes it, until all of its reads are done
+    (`commit`) or it is released (a part dropped or failed, or the expert cached meanwhile: never half written).
+  - Every path that empties the slots or lends their memory drains the reads first (drop the queued, wait for the
+    running, release every reserved slot): a large batch, `spare_clear/off/on`, `reset_group/layers`,
+    `borrow_invalidate`, each new graph (a guess its layer did not select may still be read after the last layer) and
+    the end. The threads and the reservations are in `src/llama-moe-cache-prefetch.h` (`llama_moe_prefetcher`,
+    `moe_cache_prefetch`), apart from llama.
+  - Stats at exit: `prefetch: <n> one-token steps, hit rate, misses a step; experts read ahead a step: used, wasted,
+    dropped unread (still being read at their layer); late a step, waited s, s on the host, MiB read`.
+  - Host test `tests/moe/prefetch_test.cpp` (clean under ASan/UBSan/TSan). The C++ lru + reservations replayed over the
+    measurement's dumps (P2, k 8, B 3, W 2.56 timed as `prefetch-sim.py`): code 52.86 demand misses a token vs the
+    simulator's 52.83, chat 33.61 vs 33.60, doc 36.52 vs 36.50; used and wasted within 0.02 a token. PC: greedy text
+    identical off and on (the cache needs the NPU: on the PC only the predictions run).

@@ -22,6 +22,16 @@ parts build and run anywhere:
   and miss-recall of a known prediction rank by rank, a prediction shorter than 16, the totals and the printed line, and
   random ones (a perfect prediction recalls all, recall grows with k). The graph side and the reads in `copy()` run
   only with the cache on a device: checked on the phone.
+- `moe/prefetch_test.cpp` (patch 0015): the expert prefetch (`src/llama-moe-cache-prefetch.h`) and the slot
+  reservations of the lru (`src/llama-moe-cache-lru.h`), driven as `copy()` drives them, with every slot the
+  "device" reads checked byte for byte. The read threads: need() runs a job not started first, drop_pending() does
+  not wait for a running read, failed reads with and without the fallback. The reservations: guesses selected
+  (one waited for), read and not selected (a cold entry, first in line), still being read (pending until it ends,
+  never handed out; cached when read whole, released when half of it was dropped or the expert was cached meanwhile),
+  a run of wrong guesses recycling the same 3 slots, the current selection's slots never reserved, the spare group
+  and drain(). A stress of 2 x 1,500 tokens with random picks, guesses, read times, failures and drains checks the
+  invariants after every step, and with no guesses the lru plans bit for bit as before (`moe/lru_ref.h`, the lru of
+  before the patch). Clean under the address, undefined and thread sanitizers (Raspberry Pi 5).
 - `server/snapshots_test.py` (patch 0002): llama-server's snapshots and checkpoints on storage
   (`LLAMA_SERVER_SNAPSHOT_DIR`), against a CPU build of the patched llama-server and two tiny random
   hybrid MoE models (`test-llama-archs -a qwen35moe -o`, 8 MB each: recurrent layers, so checkpoints

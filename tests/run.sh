@@ -41,6 +41,12 @@ if [ -f "$here/moe/predict_test.cpp" ]; then
   "$out/predict_test" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/moe/prefetch_test.cpp" ]; then
+  echo "== MoE cache: the expert prefetch and the slot reservations (patch 0015)"
+  "$CXX" -std=c++17 -O1 -g -pthread ${SANITIZE:-} -I"$L/src" -I"$L/ggml/include" "$here/moe/prefetch_test.cpp" -o "$out/prefetch_test"
+  "$out/prefetch_test" "$out" || fails=$((fails + 1))
+fi
+
 if [ -n "$BIN" ]; then
   echo "== llama-server: snapshots and checkpoints on storage"
   BIN=$(cd "$BIN" && pwd)
