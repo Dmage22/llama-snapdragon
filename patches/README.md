@@ -206,3 +206,11 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   768 x 40 bytes (v79) or 48 (v81) more DDR per thread, under 0.25 MB for 6 threads.
   - test-backend-ops: rows decode, the q4_0 indexer (23,040 pooled keys) and the prompt's top-k mask at a 90K
     cache (-c 92160).
+- `0011-npu-top-k-rows.patch`: the decode step's K/V row lists (the internal op `ggml_internal_top_k_rows` with
+  one row a list, which every rows graph is since 0009) are built on the NPU (`HTP_OP_TOP_K_ROWS`,
+  `htp/top-k-rows-ops.c`). As a CPU op they cost each QSA layer two NPU -> CPU -> NPU round trips a token (the list
+  and its mask): ~13-17 ms a token outside the NPU, so rows lost at 30K despite 3.9 vs 13.75 ms of attention.
+  Scalar code on one thread: the picks sorted into block order, the live picks' cells, the tail, -1 / -inf for the
+  rest. The scattered score and block lines are dropped under one barrier and prefetched together; the output is
+  cleaned for the flash attention's DMA. The grouped lists of several rows stay on the CPU.
+  - test-backend-ops: the decode lists at -c 92160, one sequence and four (`-o ggml_internal_top_k_rows`).

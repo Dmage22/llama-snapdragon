@@ -89,6 +89,13 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   2,000 rows (1, 3, 4, 7 and 8 blocks; f32 and f16; small, large, all-negative and all-zero blocks) must match
   byte for byte. A one-byte slip of the nibble packing fails 1,998 of them, and taking the positive value on a
   tie of +a and -a fails 10 (f16 rows, where ties happen).
+- `top-k-rows/build.sh` (patch 0011): the NPU's K/V row lists of a decode step (`op_top_k_rows`,
+  `htp/top-k-rows-ops.c`, compiled as shipped with stand-ins for the runtime in `stub/`) against the CPU op it
+  replaces (`ggml_compute_forward_top_k_rows`, n_group 1, transcribed): every entry of the I32 list and the F16
+  mask, with dead and out-of-range picks, the padded block's n_kv sentinel, tails out of range, strided score rows,
+  several rows, one device or three, up to -c 92160. The caches are modelled: an input read without dropping its
+  lines sees stale bytes, an output not cleaned never reaches memory. Leaving out the drop of the picks, the
+  scores, either line of a block, the cleaning of the output, or the sort fails 47-104 of the 104 cases.
 - `fa-rows/phone-checks.sh` (patch 0005, on the phone): test-backend-ops' row-list cases, and decode token by
   token against the CPU (`-b 1 -ub 1 -c 2560`, KLD over 1,280 tokens past the cell budget), rows on and off.
   The test-backend-ops cases include lists through HMX's sequential loop (2 blocks; a mask per head) and the
