@@ -39,6 +39,7 @@ KV cache:
   model's 42 layers keep a full-length cache.
 - `-ctk q8_0 -ctv q8_0 -fa on` works and runs at the same speed as f16, using about 544 MB at 64K.
 - q5_0 and q4_0 KV abort at load, because the Hexagon backend can't run SET_ROWS into those types.
+  (Patch 0006 adds SET_ROWS into q4_0, for the indexer key cache; q4_0 K/V for attention is untried.)
 - The model's trained context is 64K (`gemma4.context_length` 65536).
 
 **Memory is the real limit.** About 5.3 GB was available with nothing else running, so with this

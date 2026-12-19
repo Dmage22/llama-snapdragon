@@ -171,3 +171,14 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     back to back with different lists; two perf shapes), plus lists through HMX's sequential loop (short
     lists; a mask per head, `mh`) and the same shapes without a list (`rows=0`), which drive the contiguous
     path a3efe78 fixed.
+- `0006-indexer-cache-q4_0.patch`: Qwen4's indexer key cache at 4 bits on the NPU.
+  - `-ctki` / `--cache-type-k-idx` (llama-server too): the indexer's key cache gets a type of its own;
+    without it the cache follows `-ctk`, as before. From kv-nvfp4 3ab918b49, passed at each
+    dsa / dsa_iswa / hybrid_idx construction (upstream moved `create_memory` into the model classes).
+  - Hexagon: SET_ROWS into q4_0, the one piece missing (GET_ROWS and the lightning indexer already read q4_0;
+    a q4_0 cache aborted at load). `hvx_quantize_row_q4_0_f32` / `_f16` quantize as `quantize_row_q4_0_ref`,
+    in f32 (f16 scaling, as q8_0 does, would put about one value in 80 a level away), byte for byte in
+    `tests/idx4-q4`. q4_0 rather than nvfp4 or iq4_nl: one scale per 32 values, no codebook search, and the
+    reads were there.
+  - test-backend-ops: `SET_ROWS_KPOOL`, the cache as qwen4exp writes it (packed rows, the pooled half through a
+    strided view, both halves gathered) for f16, q8_0 and q4_0, d = 64, 128, 160.

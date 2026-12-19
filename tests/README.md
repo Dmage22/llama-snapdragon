@@ -78,6 +78,11 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   rows, and the queue must drain without being popped dry. The source before a3efe78 fails all 456 cases that
   pop a tile without a list; the sequential prefetch replayed as it was then fails the 180 list cases that
   prefetch, which `build.sh` requires.
+- `idx4-q4/build.sh` (patch 0006): the NPU's q4_0 row quantizers (`hvx_quantize_row_q4_0_f32` / `_f16`, cut out
+  of `htp/hvx-quant.h` at build time) with the intrinsics they use emulated, against ggml's `quantize_row_q4_0_ref`:
+  2,000 rows (1, 3, 4, 7 and 8 blocks; f32 and f16; small, large, all-negative and all-zero blocks) must match
+  byte for byte. A one-byte slip of the nibble packing fails 1,998 of them, and taking the positive value on a
+  tie of +a and -a fails 10 (f16 rows, where ties happen).
 - `fa-rows/phone-checks.sh` (patch 0005, on the phone): test-backend-ops' row-list cases, and decode token by
   token against the CPU (`-b 1 -ub 1 -c 2560`, KLD over 1,280 tokens past the cell budget), rows on and off.
   The test-backend-ops cases include lists through HMX's sequential loop (2 blocks; a mask per head) and the

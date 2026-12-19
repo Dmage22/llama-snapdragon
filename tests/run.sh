@@ -44,11 +44,17 @@ if [ -n "$BIN" ]; then
   python3 "$here/server/snapshots_test.py" "$BIN" "$out/a.gguf" "$out/b.gguf" "$out/server" || fails=$((fails + 1))
 fi
 
-rm -rf "$out"
 if [ -f "$here/fa-rows/build.sh" ]; then
   echo "== NPU flash attention: the K/V row gather (patch 0005)"
   CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/fa-rows/build.sh" "$L" "$out/fa-rows" || fails=$((fails + 1))
 fi
+
+if [ -f "$here/idx4-q4/build.sh" ]; then
+  echo "== NPU SET_ROWS into q4_0: the row quantizers (patch 0006)"
+  CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/idx4-q4/build.sh" "$L" "$out/idx4-q4" || fails=$((fails + 1))
+fi
+
+rm -rf "$out"
 
 echo "$fails test programs failed"
 exit "$fails"
