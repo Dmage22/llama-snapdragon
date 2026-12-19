@@ -270,3 +270,48 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     measurement's dumps (P2, k 8, B 3, W 2.56 timed as `prefetch-sim.py`): code 52.86 demand misses a token vs the
     simulator's 52.83, chat 33.61 vs 33.60, doc 36.52 vs 36.50; used and wasted within 0.02 a token. PC: greedy text
     identical off and on (the cache needs the NPU: on the PC only the predictions run).
+- `0016-npu-moe-predict-cost.patch`: cuts the NPU time of 0014's prediction nodes (~150 us a layer, ~6 ms a token on the
+  phone: down_inject matmul 47, hc_ffn_up 31, ARGSORT 29, router 24, five small ops ~5 each).
+  - The top 16 is `ggml_top_k`, not `ggml_argsort_top_k`. The Hexagon TOP_K of one F32 row of at most 256 with k <= 16
+    runs `top_k_scan` (there already for long rows: the values that beat the running k-th, then a scalar insert) on the
+    calling thread between a sync DMA in and out (`top_k_small_row` in `htp/argsort-ops.c`). The ARGSORT of 256 cost ~30 us
+    where the smallest ops take ~5: its bitonic network is ~19 KB of straight-line code (Hexagon v75 build with LLVM: 2,252
+    packets, no spills, a few us of work), fetched cold by an op run once a layer, plus a worker thread's start. The scan
+    is ~1.6 KB. Estimated ~6-8 us: ~22 us a layer, ~0.85 ms a token. Same ids for distinct values, best first; ties to the
+    lower index, -inf after the finite values, NaN last. The CPU's top_k swaps its first two (no cache there; the counts
+    are of sets).
+  - With one token the prediction scales its 256 lo rows alone (it needs no inject rows): the NPU's SCALE+UNARY fusion
+    then takes the scale into the SILU, which the 260-row scale's shape kept apart. One op less a layer, ~5 us, ~0.2 ms a
+    token. Same values.
+  - `LLAMA_MOE_PREDICT_LAYERS` (`1-18,20-39`; unset: all) picks the layers predicted. Leave-one-out replays of the PC dumps
+    (`prefetch-sim.py`'s model, P2 k 8 B 3) found every layer worth more than its ~0.12 ms: the least, layer 19, loses
+    0.11 ms a token at W 1.5 and 0.24 at W 2.56, the mean 0.52 / 0.76. So all stay the default.
+  - The stats line says when the prefetch was on (`moe predict (prefetch on: misses counted after the read-ahead): ...`): a
+    predicted miss read in time counts as a hit, so miss-recall reads low then.
+  - Not done (estimates): the router as a Q8_0 copy for the prediction (0.5 MiB instead of 2: ~12-15 us a layer, ~0.5 ms a
+    token, +21 MiB); the predictor's and layer N's down_inject as one NX matmul (same input only with the gammas folded into
+    the weights: one op's start, ~5 us). The real routers' ARGSORT (40 a token, 1.2 ms) would take the same TOP_K path.
+  - Host test `tests/top-k-small/` (the scan cut out of `argsort-ops.c`, 55,664 cases); test-backend-ops: `-o TOP_K` with
+    `order=1` cases (best first, one row of 17-256 and 3x2 rows; ties), perf cases of ARGSORT and TOP_K of 256. PC: greedy
+    text identical with the predictions off, on, and with layer 19 skipped; decode nodes 5,957 -> 5,918 (5,905 without 19).
+- `0017-npu-top-k-rows-speed.patch`: the decode step's row lists (0011) cost ~125 us a call on the phone, 20 calls a token
+  (a list and its mask per QSA layer x 10) = 2.5 ms. From the code: the output loop took a software division and modulo
+  by n_blk for each of the 2,304 entries (Hexagon has no integer divide) plus a score load and compare per entry, the
+  shell sort of the 512 picks ~3,000 passes of its outer loop, and ~1,000 scattered score and block lines were dropped
+  and fetched, on one thread. The mask call redid all of it for the same picks.
+  - One op for the pair: qwen4exp builds the I32 list and the F16 mask from the same inputs (the mask comes first in the
+    graph); `HTP_FUSE_TOP_K_ROWS_PAIR` (htp-fusion.cpp) fuses two adjacent `HTP_OP_TOP_K_ROWS` with the same sources and
+    kernel params but the type into one that writes both (dsts[0] and dsts[1]): 10 calls a token.
+  - The kernel cuts each row's picks into chunks of at least 80, one per worker job (6 for 512 picks): each job builds a
+    bitmap of the row's picks (a pick past n_pick or negative is counted, not set), scans it up to its chunk (popcount
+    skips whole words) and so has its picks in block order without a sort, drops and prefetches its live picks' score
+    and block lines, then writes its entries pick by pick (no division); the last chunk writes the tail and the padding.
+    The shell sort stays for a block picked twice or more than 512K blocks. Each job cleans its own entries.
+    `GGML_HEXAGON_TKR_THREADS=<n>` caps the jobs (default all the threads); `GGML_HEXAGON_OPFUSION=2097150` (every
+    fusion but this one) splits the pair again, both for A/B on the phone.
+  - Estimated ~10-15 us a fused call (both lists), ~0.1-0.15 ms a token instead of 2.5 ms; the op profile is to confirm.
+  - Host test `tests/top-k-rows`: 582 cases, both outputs alone and fused (either first), 1-7 threads (the jobs run one
+    after another, the last first), blocks picked twice, more blocks than the bitmap, lists that end inside the picks'
+    entries, the job counts and a scratch for two jobs; the cache model's buffers are line aligned. 23 mutations: 18
+    caught, the 5 left change only speed or redundant work. test-backend-ops: the pair at -c 92160 (one sequence and
+    four), 8192 x 4 rows and two small shapes (one with blocks picked twice), both orders (`-o ggml_internal_top_k_rows`).

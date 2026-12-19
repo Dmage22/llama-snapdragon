@@ -72,8 +72,13 @@ if [ -f "$here/fa-mask-scan/build.sh" ]; then
 fi
 
 if [ -f "$here/top-k-rows/build.sh" ]; then
-  echo "== NPU K/V row lists of a decode step (patch 0011)"
+  echo "== NPU K/V row lists of a decode step (patches 0011, 0017)"
   CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/top-k-rows/build.sh" "$L" "$out/top-k-rows" || fails=$((fails + 1))
+fi
+
+if [ -f "$here/top-k-small/build.sh" ]; then
+  echo "== NPU top-k of one short row: the scan (patch 0016)"
+  CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/top-k-small/build.sh" "$L" "$out/top-k-small" || fails=$((fails + 1))
 fi
 
 rm -rf "$out"

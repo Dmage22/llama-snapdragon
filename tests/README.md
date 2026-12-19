@@ -109,13 +109,24 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   masks for k-pool masks (2,051 live cells in groups of 4) over decode caches of 8K-92K cells with the HVX decode's
   64 KB scratch, prompt strips, and the HMX tile-mask path. In a git tree with 11c9547cc it also runs the scan
   before 0012, which reports every block active past 32,768 cells.
-- `top-k-rows/build.sh` (patch 0011): the NPU's K/V row lists of a decode step (`op_top_k_rows`,
-  `htp/top-k-rows-ops.c`, compiled as shipped with stand-ins for the runtime in `stub/`) against the CPU op it
-  replaces (`ggml_compute_forward_top_k_rows`, n_group 1, transcribed): every entry of the I32 list and the F16
-  mask, with dead and out-of-range picks, the padded block's n_kv sentinel, tails out of range, strided score rows,
-  several rows, one device or three, up to -c 92160. The caches are modelled: an input read without dropping its
-  lines sees stale bytes, an output not cleaned never reaches memory. Leaving out the drop of the picks, the
-  scores, either line of a block, the cleaning of the output, or the sort fails 47-104 of the 104 cases.
+- `top-k-rows/build.sh` (patches 0011, 0017; needs 0017's kernel): the NPU's K/V row lists of a decode step
+  (`op_top_k_rows`, `htp/top-k-rows-ops.c`, compiled as shipped with stand-ins for the runtime in `stub/`) against
+  the CPU op it replaces (`ggml_compute_forward_top_k_rows`, n_group 1, transcribed): every entry of the I32 list
+  and the F16 mask, each alone and both from one call (the fused pair, either first), with dead and out-of-range
+  picks, the padded block's n_kv sentinel, tails out of range, strided score rows, several rows, one device or
+  three, 1-7 worker threads (the jobs run one after another, the last first), blocks picked twice (the sort), more
+  blocks than the bitmap takes, lists that end inside the picks' entries, up to -c 92160; 582 cases, plus the job
+  counts and a scratch for two jobs. The caches are modelled on line-aligned buffers: an input read without dropping
+  its lines sees stale bytes, an output not cleaned never reaches memory. 18 of 23 mutations fail it (leaving out
+  the drop of the picks, the extra cells, the scores, either line of a block, the cleaning of either output, the
+  duplicate check, the list's cut, the tail ...); the 5 that pass change only speed or redundant work.
+- `top-k-small/build.sh` (patch 0016): the scan a one-row TOP_K of n <= 256, k <= 16 now runs on the NPU (`top_k_scan`
+  with its helpers and the path's gate `top_k_small_ok`, cut out of `htp/argsort-ops.c`, the intrinsics emulated)
+  against a stable sort, best first: every n from 1 to 256, k 1-16, distinct values, random logits, ties, infinities,
+  NaN, signed zeros, ascending and descending rows, rows of only -inf and NaN, 55,664 cases, the row's tail past n
+  poisoned and the output past k checked untouched. Ties go to the lower index, -inf after the finite values, NaN
+  last. Inserting ties ahead of their equals fails 11,626 cases, dropping the tail mask 51,219, and skipping the
+  scalar re-check against the running k-th 24,676.
 - `fa-rows/phone-checks.sh` (patch 0005, on the phone): test-backend-ops' row-list cases, and decode token by
   token against the CPU (`-b 1 -ub 1 -c 2560`, KLD over 1,280 tokens past the cell budget), rows on and off.
   The test-backend-ops cases include lists through HMX's sequential loop (2 blocks; a mask per head) and the

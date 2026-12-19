@@ -1,0 +1,270 @@
+diff --git a/ggml/src/ggml-hexagon/htp/argsort-ops.c b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+index 218c8d271..685f41a56 100644
+--- a/ggml/src/ggml-hexagon/htp/argsort-ops.c
++++ b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+@@ -1453,6 +1453,33 @@ static void htp_top_k_identity_job(const htp_thread_t * th, unsigned int n, unsi
+     dma_queue_flush(dma_q);
+ }
+ 
++// One row, n <= 256, k <= 16 (a decode step's predicted experts, 16 of 256): the scan on the calling thread. It reads the
++// few values that beat the running k-th (~2 KB of code), where the bitonic network is ~19 KB of straight-line code that an
++// op run once a layer fetches cold, and no worker thread has to start: the argsort of 256 took ~30 us a layer, the
++// smallest ops ~5. Same ids as the network for distinct values (best first); ties go to the lower index, NaN last.
++#define TOP_K_SMALL_MAX_N 256u
++#define TOP_K_SMALL_MAX_K 16u
++
++static inline bool top_k_small_ok(const struct htp_tensor * src0, uint32_t nrows, uint32_t ne00, uint32_t k) {
++    return src0->type == HTP_TYPE_F32 && nrows == 1u && ne00 <= TOP_K_SMALL_MAX_N && k <= TOP_K_SMALL_MAX_K && k < ne00;
++}
++
++static void top_k_small_row(struct htp_ops_context * octx, uint32_t r, float * vals, int32_t * idx) {
++    const struct htp_tensor * src0 = octx->src[0];
++    const struct htp_tensor * dst  = octx->dst;
++    const struct htp_sort_kernel_params * kparams = (const struct htp_sort_kernel_params *) octx->kernel_params;
++
++    const struct htp_tensor_row_coord c = init_row_coord(r, src0->ne[1], src0->ne[2], &kparams->div_ne01, &kparams->div_ne01_ne02);
++    dma_queue * dma_q = octx->ctx->dma[0];
++
++    struct htp_thread_trace * tr = &octx->ctx->trace[0];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
++    dma_sync_read(dma_q, vals, src0->data + coord_offset(c, src0->nb[1], src0->nb[2], src0->nb[3]), src0->ne[0] * sizeof(float));
++    top_k_scan(vals, src0->ne[0], dst->ne[0], NULL, idx);
++    dma_sync_write(dma_q, dst->data + coord_offset(c, dst->nb[1], dst->nb[2], dst->nb[3]), idx, dst->ne[0] * sizeof(int32_t));
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
++}
++
+ static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
+     const struct htp_tensor * src0 = octx->src[0];
+     const struct htp_tensor * dst  = octx->dst;
+@@ -1504,6 +1531,11 @@ static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
+     float *   merge_values  = VTCM_LAYOUT_PTR(float,   vtcm_base, layout.off_merge_values);
+     int32_t * merge_indices = VTCM_LAYOUT_PTR(int32_t, vtcm_base, layout.off_merge_indices);
+ 
++    if (is_top_k && top_k_small_ok(src0, nrows, ne00, k)) {
++        top_k_small_row(octx, row_start, (float *) phase1_base, (int32_t *) (phase1_base + layout.row_values_size));
++        return HTP_STATUS_OK;
++    }
++
+     if (is_top_k && k >= ne00) {
+         init_indices_ramp((int32_t *) phase1_base, k, 0);
+         const uint32_t n_idx_vecs = (uint32_t) (layout.row_indices_size >> 7);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 07b4c61c1..8c4c42b92 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -3815,7 +3815,9 @@ struct llama_moe_cache::impl {
+         if (!pred.st.layers.empty()) {
+             char buf[256];
+             llama_moe_predict_stats::format(pred.st.total(), pred.st.tokens(), buf, sizeof(buf));
+-            LLAMA_LOG_INFO("llama_moe_cache: moe predict: %s\n", buf);
++            // with the read-ahead on, a predicted miss it read in time is a hit by the time it is counted: miss-recall reads low
++            LLAMA_LOG_INFO("llama_moe_cache: moe predict%s: %s\n",
++                prefetch.ok ? " (prefetch on: misses counted after the read-ahead)" : "", buf);
+             const char * per_layer = getenv("LLAMA_MOE_PREDICT_LOG");
+             if (per_layer != nullptr && atoi(per_layer) != 0) {
+                 for (size_t il = 0; il < pred.st.layers.size(); ++il) {
+diff --git a/src/models/models.h b/src/models/models.h
+index 9f80b99d8..237bd410c 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3257,7 +3257,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * w_inject,
+                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
+                             int   il,
+-                           bool   fused_any = false); // the fused op also with il -1 (unnamed, unregistered)
++                           bool   predict = false); // a prediction (il -1): the fused op too (unnamed, unregistered), no inject
+ 
+         ggml_tensor * build_hc_combine(
+                     ggml_tensor * residual,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8fc30a5d7..751d95467 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -26,6 +26,40 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
+     }
+ }
+ 
++// LLAMA_MOE_PREDICT_LAYERS: the layers whose experts are predicted (each by the layer before it), a list of layers and ranges such
++// as "1-18,20-39"; unset: all. Returns one flag a layer up to the highest listed, empty for all; a bad list keeps all
++static std::vector<char> qwen4exp_predict_layers(const char * s) {
++    std::vector<char> on;
++    if (s == nullptr) {
++        return on;
++    }
++    for (const char * p = s; *p != '\0';) {
++        char * end = nullptr;
++        const long a = strtol(p, &end, 10);
++        long b = a;
++        if (end != p && *end == '-') {
++            const char * q = end + 1;
++            b = strtol(q, &end, 10);
++            if (end == q) {
++                end = nullptr;
++            }
++        }
++        if (end == nullptr || end == p || a < 0 || b < a || b > 4095 || (*end != ',' && *end != '\0')) {
++            LLAMA_LOG_WARN("%s: LLAMA_MOE_PREDICT_LAYERS=\"%s\" is not a list of layers like \"1-18,20-39\", predicting all\n", __func__, s);
++            return {};
++        }
++        if ((size_t) b >= on.size()) {
++            on.resize(b + 1, 0);
++        }
++        std::fill(on.begin() + a, on.begin() + b + 1, 1);
++        p = *end == ',' ? end + 1 : end;
++    }
++    if (on.empty()) {
++        on.push_back(0); // an empty list: none
++    }
++    return on;
++}
++
+ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+@@ -415,7 +449,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+         ggml_tensor *  w_inject,
+         ggml_tensor *  w_down_inject,
+         int            il,
+-        bool           fused_any) {
++        bool           predict) {
+     const int64_t hc     = hparams.dsv4_hc_mult;
+     const int64_t hc_dim = hc * n_embd;
+     const int64_t nt     = x->ne[2];
+@@ -431,7 +465,13 @@ llama_model_qwen4exp::graph::build_hc_mix(
+ 
+     ggml_tensor * lo = nullptr;
+     ggml_tensor * inject = nullptr;
+-    if (w_down_inject) {
++    if (w_down_inject && predict && nt == 1) {
++        // a prediction needs no inject: the lo rows of one token, scaled alone (contiguous, the shape of the silu), let
++        // the NPU fuse the scale into the silu
++        const int64_t n_lo = w_down_inject->ne[1] - hc;
++        ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
++        lo = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
++    } else if (w_down_inject) {
+         // one matmul for both: the hc_down rows, then the hc_inject rows
+         const int64_t n_lo = w_down_inject->ne[1] - hc;
+         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+@@ -448,7 +488,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+     cb(gate, "hc_gate", il);
+ 
+     ggml_tensor * mixed = nullptr;
+-    if (cparams.fused_dsv4_hc_pre && (il >= 0 || fused_any)) {
++    if (cparams.fused_dsv4_hc_pre && (il >= 0 || predict)) {
+         // sigmoid gate and mean over the streams in one op
+         mixed = ggml_dsv4_hc_pre_gated(ctx0,
+                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
+@@ -572,6 +612,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         return false;
+     }();
+     const bool moe_predict = moe_predict_env && n_tokens == 1;
++    // each predicted layer costs the NPU ~0.1 ms a token; the PC replay (lsd patch 0016) found every layer worth more than that
++    static const std::vector<char> moe_predict_layers = qwen4exp_predict_layers(getenv("LLAMA_MOE_PREDICT_LAYERS"));
++    auto moe_predict_layer = [&](int il) {
++        return moe_predict_layers.empty() || ((size_t) il < moe_predict_layers.size() && moe_predict_layers[il]);
++    };
+ 
+     for (int il = 0; il < n_layer; ++il) {
+         const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+@@ -629,14 +674,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         cur = ffn_mix.cur;
+ 
+-        if (moe_predict && il + 1 < n_layer && model.layers[il].ffn_gate_inp && model.layers[il + 1].ffn_gate_inp) {
++        if (moe_predict && il + 1 < n_layer && model.layers[il].ffn_gate_inp && model.layers[il + 1].ffn_gate_inp &&
++                moe_predict_layer(il + 1)) {
+             // layer il+1's ffn mixer on this layer's post-attention residual, then its router: the experts it will likely select
+             const auto & next = model.layers[il + 1];
+             ggml_tensor * mixed = build_hc_mix(res_hc, next.hc_ffn_norm, next.hc_ffn_down, next.hc_ffn_up, next.hc_ffn_inject,
+                     next.hc_ffn_down_inject, -1, true).cur;
+-            ggml_tensor * top = ggml_argsort_top_k(ctx0, ggml_mul_mat(ctx0, next.ffn_gate_inp, mixed), 16);
++            // top_k, not argsort + view: on the NPU it is a short scan on one thread, the argsort of 256 cost ~30 us a layer. Best
++            // first there; the CPU's top_k swaps the first two (no cache runs there, and recall@8/12/16 count sets)
++            ggml_tensor * top = ggml_top_k(ctx0, ggml_mul_mat(ctx0, next.ffn_gate_inp, mixed), 16);
+             // the cache reads them after the split, so the allocator must not reuse their memory in it
+-            ggml_set_output(top->view_src);
+             ggml_set_output(top);
+             cb(top, "moe_predict", il + 1);
+             ggml_build_forward_expand(gf, top);
+diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
+index 4fe2f977f..ec0b65de5 100644
+--- a/tests/test-backend-ops/other.cpp
++++ b/tests/test-backend-ops/other.cpp
+@@ -2680,6 +2680,49 @@ struct test_mean : public test_case {
+     }
+ };
+ 
++// GGML_OP_TOP_K of a few of at most 256 distinct values (qwen4exp's next-layer expert prediction in a decode step: 16 of 256,
++// where it replaced argsort + view): the tested backend (a) must also give them best first, as the argsort did. The CPU's
++// top_k swaps its first two on purpose, so a CPU backend under test is checked with them swapped back
++struct test_top_k_order : public test_top_k {
++    test_top_k_order(std::array<int64_t, 4> ne, int k)
++        : test_top_k(GGML_TYPE_F32, ne, k, false) {}
++
++    std::string vars() override {
++        return test_top_k::vars() + ",order=1";
++    }
++
++    double err(const float * a, const float * b, size_t n) override {
++        double diff = test_top_k::err(a, b, n);
++        if (n != (size_t) (ggml_nrows(input) * k)) {
++            return diff; // a sentinel
++        }
++
++        std::vector<float> src(ggml_nelements(input));
++        ggml_backend_tensor_get(input, src.data(), 0, ggml_nbytes(input));
++        const bool cpu = input->buffer && strcmp(ggml_backend_buffer_name(input->buffer), "CPU") == 0;
++        const int64_t cols = input->ne[0];
++        std::vector<int32_t> ref(cols);
++        std::vector<int32_t> got(k);
++        for (int64_t r = 0; r < ggml_nrows(input); r++) {
++            const float * row = src.data() + r*cols;
++            for (int64_t c = 0; c < cols; c++) {
++                ref[c] = (int32_t) c;
++            }
++            std::stable_sort(ref.begin(), ref.end(), [row](int32_t x, int32_t y) { return row[x] > row[y]; });
++            for (int c = 0; c < k; c++) {
++                got[c] = (int32_t) a[r*k + c];
++            }
++            if (cpu && k > 1) {
++                std::swap(got[0], got[1]);
++            }
++            for (int c = 0; c < k; c++) {
++                diff += got[c] != ref[c] ? 1.0 : 0.0;
++            }
++        }
++        return diff;
++    }
++};
++
+ // GGML_OP_UPSCALE
+ struct test_upscale : public test_case {
+     const ggml_type type;
+@@ -4851,6 +4894,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));  // small k: unfused fallback
+ 
++    // a few of at most 256, one row (qwen4exp's next-layer expert prediction: 16 of 256) and a few rows; best first
++    for (int64_t n : { 256, 200, 129, 33, 17 }) {
++        for (int k : { 1, 2, 8, 16 }) {
++            test_cases.emplace_back(new test_top_k_order({ n, 1, 1, 1 }, k));
++        }
++        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { n, 1, 1, 1 }, 16, true));
++        test_cases.emplace_back(new test_top_k_order({ n, 3, 2, 1 }, 16));
++    }
++
+ 
+     // exhaustive top_k tests
+     //for (int i = 1; i < 9999; ++i) {
+@@ -5297,6 +5349,11 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 1,  1, 1}));
+     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 16, 1, 1}));
+ 
++    // a MoE router's 256 experts in a decode step: the argsort qwen4exp's next-layer prediction used, the top_k it uses now
++    test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {256, 1, 1, 1}, GGML_SORT_ORDER_DESC));
++    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {256, 1, 1, 1}, 16));
++    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {256, 1, 1, 1}, 8));
++
+     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+     // widths around the tiling threshold
+     for (auto cols : {4096, 8192, 12288, 16384, 24576, 32768, 65536, 131072}) {

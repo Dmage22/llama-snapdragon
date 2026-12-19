@@ -23,14 +23,36 @@ struct htp_tensor {
 
 struct fastdiv_values { uint32_t m, l; };
 struct htp_mdev_group { uint32_t count, idx; struct fastdiv_values count_div; };
-struct htp_context { struct htp_mdev_group mdev; void * ddr_spad_base; size_t ddr_spad_size; };
+typedef struct { int unused; } htp_thread_t;
+typedef void (*work_queue_func_t)(const htp_thread_t * th, unsigned int n, unsigned int i, void *);
+typedef struct { uint32_t n_threads; uint32_t n_runs, n_jobs; } * work_queue_t;
+struct htp_context { struct htp_mdev_group mdev; void * ddr_spad_base; size_t ddr_spad_size; work_queue_t hvx_queue; };
 struct htp_ops_context {
     struct htp_context * ctx;
     const struct htp_tensor * src[10];
-    const struct htp_tensor * dst;
+    union {
+        const struct htp_tensor * dst;
+        const struct htp_tensor * dsts[4];
+    };
     uint8_t kernel_params[128];
+    uint32_t n_hvx;
     size_t ddr_spad_used;
 };
+
+// the worker threads, one job after another, the last first: a job that needs another's work done before it fails
+static inline bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigned int n) {
+    if (n == 0 || n > q->n_threads) {
+        printf("work_queue_run: %u jobs for %u threads\n", n, q->n_threads);
+        abort();
+    }
+    q->n_runs++;
+    q->n_jobs += n;
+    htp_thread_t th = { 0 };
+    for (unsigned int i = n; i-- > 0;) {
+        func(&th, n, i, data);
+    }
+    return true;
+}
 
 struct htp_tensor_mdev_range { uint32_t start, count; };
 static inline struct htp_tensor_mdev_range htp_tensor_mdev_partition(uint32_t n, uint32_t align, uint32_t idx, uint32_t count,
@@ -51,13 +73,17 @@ static inline void htp_ddr_spad_restore(struct htp_ops_context * octx, size_t ma
 
 // ---- the caches ----
 #define EMU_PAIRS 8
-typedef struct { uint8_t * real, * shadow; size_t size; bool out; } emu_pair;
+typedef struct { uint8_t * real, * shadow; size_t size; bool out; void * alloc[2]; } emu_pair;
 extern emu_pair emu_pairs[EMU_PAIRS];
 extern int emu_n_pairs;
 
 static inline void * emu_buffer(void ** real, size_t size, bool out) {
     emu_pair * p = &emu_pairs[emu_n_pairs++];
-    p->real = (uint8_t *) malloc(size); p->shadow = (uint8_t *) malloc(size); p->size = size; p->out = out;
+    // on whole lines, as the NPU's buffers: a run of cells is on one line or two by its address
+    p->alloc[0] = malloc(size + 64); p->alloc[1] = malloc(size + 64);
+    p->real   = (uint8_t *) (((uintptr_t) p->alloc[0] + 63) & ~(uintptr_t) 63);
+    p->shadow = (uint8_t *) (((uintptr_t) p->alloc[1] + 63) & ~(uintptr_t) 63);
+    p->size = size; p->out = out;
     memset(p->real, 0xEE, size); memset(p->shadow, 0xEE, size);  // the caches hold whatever was there before
     *real = p->real;
     return p->shadow;

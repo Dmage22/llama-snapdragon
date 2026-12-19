@@ -1,0 +1,606 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index ff8525ae3..994c19904 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -139,6 +139,7 @@ int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3),
+ int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+ int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
+ int    opt_fa_rows       = 0; // 1 = flash attention takes K/V row lists (src[5]); default off until the kernels are proven
++int    opt_tkr_threads   = 0; // the most threads of a row list builder (HTP_OP_TOP_K_ROWS), 0 = all
+ int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+ int    opt_gdn_select    = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+ int    opt_ssm_select    = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+@@ -3998,6 +3999,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
+     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
+     const char * str_fa_rows   = getenv("GGML_HEXAGON_FA_ROWS");
++    const char * str_tkr_threads = getenv("GGML_HEXAGON_TKR_THREADS");
+     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
+     const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
+     const char * str_ssm_select = getenv("GGML_HEXAGON_SSM_SELECT");
+@@ -4074,6 +4076,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
+     opt_fa_rows   = str_fa_rows   ? atoi(str_fa_rows)                    : opt_fa_rows;
++    opt_tkr_threads = str_tkr_threads ? atoi(str_tkr_threads)             : opt_tkr_threads;
+     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
+     opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
+     opt_ssm_select    = str_ssm_select    ? atoi(str_ssm_select)          : opt_ssm_select;
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index c8aabd131..9c372625e 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -28,6 +28,7 @@ extern int    opt_mm_fwht;
+ extern int    opt_fa_select;
+ extern int    opt_fa_split;
+ extern int    opt_fa_rows;
++extern int    opt_tkr_threads;
+ extern int    opt_li_select;
+ extern int    opt_gdn_select;
+ extern int    opt_ssm_select;
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 37b9ac23b..4f64e46eb 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -577,6 +577,37 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
+     return true;
+ }
+ 
++// qwen4exp's decode step asks for a row list twice from the same picks: the I32 list and its F16 mask. One op writes
++// both (dsts[0] the first's, dsts[1] the second's), so the scattered reads and the sort are done once a layer
++static bool fuse_top_k_rows_pair(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
++    GGML_UNUSED(sess);
++    if (prev.opcode != HTP_OP_TOP_K_ROWS || prev.outputs.size() != 1 || cur.outputs.size() != 1) return false;
++
++    const ggml_tensor * a = prev.node;
++    const ggml_tensor * b = cur.node;
++    for (int i = 0; i < GGML_MAX_SRC; ++i) {
++        if (a->src[i] != b->src[i]) return false;
++    }
++
++    // the same list but for its type: both solved, so the kernel params say it (n_kv, the shapes)
++    htp_top_k_rows_kernel_params ka, kb;
++    memcpy(&ka, prev.kernel_params, sizeof(ka));
++    memcpy(&kb, cur.kernel_params, sizeof(kb));
++    if (ka.out_f16 == kb.out_f16) return false;
++    kb.out_f16 = ka.out_f16;
++    if (memcmp(&ka, &kb, sizeof(ka)) != 0) return false;
++
++    // the second output is written while the inputs are still read
++    if (htp_tensors_overlap(a, b)) return false;
++    for (const auto * in : prev.inputs) {
++        if (in && htp_tensors_overlap(b, in)) return false;
++    }
++
++    prev.outputs.push_back(b);
++    prev.fused.push_back(b);
++    return true;
++}
++
+ static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+     if (prev.opcode != HTP_OP_SSM_CONV) return false;
+ 
+@@ -942,6 +973,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
+             return htp_fusion_enabled(HTP_FUSE_REPEAT_GET_ROWS) && fuse_repeat_get_rows(sess, prev, cur);
+         case HTP_OP_CPY:
+             return htp_fusion_enabled(HTP_FUSE_GDN_CPY) && fuse_gdn_cpy(sess, prev, cur);
++        case HTP_OP_TOP_K_ROWS:
++            return htp_fusion_enabled(HTP_FUSE_TOP_K_ROWS_PAIR) && fuse_top_k_rows_pair(sess, prev, cur);
+         case HTP_OP_MUL_MAT:
+             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX) && fuse_mm_nx(sess, prev, cur, false);
+         case HTP_OP_MUL_MAT_ID:
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index 404b83bee..6002eb30c 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -24,6 +24,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_RMS_NORM_MUL_MM  = (1 << 18), // 262144
+     HTP_FUSE_RMS_NORM_MUL_GLU = (1 << 19), // 524288
+     HTP_FUSE_SSM_CONV_L2_NORM = (1 << 20), // 1048576
++    HTP_FUSE_TOP_K_ROWS_PAIR  = (1 << 21), // 2097152
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 56d013e8a..6f522f393 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -4733,6 +4733,7 @@ static bool htp_kparams_solve_top_k_rows(
+     kparams->ne1     = (uint32_t) dst->ne[1];
+     kparams->ne2     = (uint32_t) dst->ne[2];
+     kparams->out_f16 = dst->type == GGML_TYPE_F16;
++    kparams->n_threads = opt_tkr_threads > 0 ? (uint32_t) opt_tkr_threads : 0;
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/top-k-rows-ops.c b/ggml/src/ggml-hexagon/htp/top-k-rows-ops.c
+index e9e195360..9d7cf6dcf 100644
+--- a/ggml/src/ggml-hexagon/htp/top-k-rows-ops.c
++++ b/ggml/src/ggml-hexagon/htp/top-k-rows-ops.c
+@@ -13,20 +13,29 @@
+ 
+ // The K/V row lists of a decode step's k-pool selection, as ggml_compute_forward_top_k_rows (n_group 1) builds them
+ // on the CPU: computed here, the selection, the lists and the attention stay on the NPU, where a CPU op would cost
+-// each QSA layer a round trip to the host. A few thousand entries a row: scalar code on the calling thread.
++// each QSA layer a round trip to the host. The graph asks for the I32 list and for its F16 mask from the same inputs:
++// htp-fusion.cpp makes the pair one op, which writes both (dsts[0] as kp->out_f16 says, dsts[1] the other).
++//
++// Each row's picks are cut into chunks, one per worker job. A job puts its chunk's picks in block order (a bitmap of
++// the row's picks, scanned up to the chunk; a sort when a block is picked twice), reads the live ones' scores and cells
++// and writes their entries; the last chunk also writes the extra cells and the padding. The entries follow the picks,
++// so there is no division per entry.
+ //
+ // Every input is read with scalar loads, so its cache lines are dropped first: blocks and extra are written by the
+-// host for every graph, and the caches may hold the previous graph's copy. The output lines are cleaned after the
+-// stores: the flash attention reads the mask by DMA, which sees memory, not the caches.
++// host for every graph, score and top_k by DMA, and the caches may hold the previous graph's copy. The output lines
++// are cleaned after the stores: the flash attention reads the lists by DMA, which sees memory, not the caches.
+ 
+ #define TOP_K_ROWS_NINF_F16 0xfc00u
+ 
++// picks a job at least, and the bitmap's limit (blocks): more blocks sort the picks instead
++#define TOP_K_ROWS_MIN_CHUNK 80
++#define TOP_K_ROWS_MAX_BITS  (512u * 1024u)
++
+ static inline void top_k_rows_drop(const void * p, size_t n) {
+     hex_l2flush((void *) p, n);
+ }
+ 
+-// shell sort of the row's picks (Ciura's gaps): the list is in block order, so the runs of neighbouring picks are
+-// contiguous for the DMA
++// shell sort of the row's picks (Ciura's gaps), when they hold a block twice or too many blocks for the bitmap
+ static void top_k_rows_sort(int32_t * a, uint32_t n) {
+     static const uint32_t gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+     for (uint32_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); ++g) {
+@@ -42,14 +51,207 @@ static void top_k_rows_sort(int32_t * a, uint32_t n) {
+     }
+ }
+ 
++struct top_k_rows_job {
++    const struct htp_ops_context *              octx;
++    const struct htp_top_k_rows_kernel_params * kp;
++    const struct htp_tensor *                   out_i32;  // either may be NULL, not both
++    const struct htp_tensor *                   out_f16;
++    uint32_t                                    row_start;
++    uint32_t                                    n_rows;
++    uint32_t                                    n_chunks;  // a row's
++    uint32_t                                    n_words;   // of the bitmap, 0: sort
++    uint8_t *                                   spad;      // a job's: n_top picks, then the bitmap
++    size_t                                      spad_picks;
++    size_t                                      spad_job;
++};
++
++// the ranks k0..k1-1 of the row's picks in ascending order (as std::sort leaves them) into out. The negative picks come
++// first and those past n_pick last: both are dead, listed as -1 and n_pick. false: a block is picked twice
++static bool top_k_rows_range(const uint8_t * top_k_row, uint32_t nb0, uint32_t n_top, uint32_t n_pick, uint32_t * bits,
++                             uint32_t n_words, uint32_t k0, uint32_t k1, int32_t * out) {
++    memset(bits, 0, (size_t) n_words * sizeof(uint32_t));
++    uint32_t n_lo = 0;
++    for (uint32_t k = 0; k < n_top; ++k) {
++        const int32_t p = *(const int32_t *) (top_k_row + k * nb0);
++        if (p < 0) {
++            n_lo++;
++        } else if ((uint32_t) p < n_pick) {
++            const uint32_t m = 1u << (p & 31);
++            if (bits[p >> 5] & m) {
++                return false;
++            }
++            bits[p >> 5] |= m;
++        }
++    }
++
++    uint32_t k = k0;  // the next rank to list
++    for (; k < k1 && k < n_lo; ++k) {
++        *out++ = -1;
++    }
++    uint32_t rank = n_lo;  // of the word's first set bit
++    for (uint32_t w = 0; w < n_words && k < k1; ++w) {
++        uint32_t m = bits[w];
++        if (m == 0) {
++            continue;
++        }
++        const uint32_t c = (uint32_t) __builtin_popcount(m);
++        if (rank + c <= k) {
++            rank += c;
++            continue;
++        }
++        for (; m != 0 && k < k1; m &= m - 1, ++rank) {
++            if (rank >= k) {
++                *out++ = (int32_t) (w * 32 + (uint32_t) __builtin_ctz(m));
++                ++k;
++            }
++        }
++    }
++    for (; k < k1; ++k) {
++        *out++ = (int32_t) n_pick;
++    }
++    return true;
++}
++
++static inline void top_k_rows_store(int32_t * di, uint16_t * df, uint32_t e, int32_t c) {
++    if (di) {
++        di[e] = c;
++    }
++    if (df) {
++        df[e] = c >= 0 ? 0 : TOP_K_ROWS_NINF_F16;
++    }
++}
++
++// a pick's cells are a run within one or two lines: the last cell's line too when it is not the first's
++static inline bool top_k_rows_two_lines(const uint8_t * b, uint32_t span) {
++    return ((((uintptr_t) b) ^ ((uintptr_t) b + span)) & ~(uintptr_t) 63) != 0;
++}
++
++static void top_k_rows_chunk(const struct top_k_rows_job * jb, uint32_t ir, uint32_t ch, int32_t * picks, uint32_t * bits) {
++    const struct htp_top_k_rows_kernel_params * kp = jb->kp;
++
++    const struct htp_tensor * top_k  = jb->octx->src[0];
++    const struct htp_tensor * score  = jb->octx->src[1];
++    const struct htp_tensor * blocks = jb->octx->src[2];
++    const struct htp_tensor * extra  = jb->octx->src[3];
++
++    const uint32_t i1 = ir % kp->ne1;
++    const uint32_t i2 = (ir / kp->ne1) % kp->ne2;
++    const uint32_t i3 = ir / (kp->ne1 * kp->ne2);
++
++    const uint8_t * top_k_row = (const uint8_t *) (uintptr_t) top_k->data + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
++    const uint8_t * score_row = (const uint8_t *) (uintptr_t) score->data + i1 * score->nb[1] + i2 * score->nb[2] + i3 * score->nb[3];
++    const uint8_t * extra_row = (const uint8_t *) (uintptr_t) extra->data + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3];
++    const uint8_t * blk_base  = (const uint8_t *) (uintptr_t) blocks->data;
++
++    const struct htp_tensor * oi = jb->out_i32;
++    const struct htp_tensor * of = jb->out_f16;
++    int32_t *  di = oi ? (int32_t *) ((uint8_t *) (uintptr_t) oi->data + i1 * oi->nb[1] + i2 * oi->nb[2] + i3 * oi->nb[3]) : NULL;
++    uint16_t * df = of ? (uint16_t *) ((uint8_t *) (uintptr_t) of->data + i1 * of->nb[1] + i2 * of->nb[2] + i3 * of->nb[3]) : NULL;
++
++    const uint32_t n_top = kp->n_top, n_blk = kp->n_blk, n_res = kp->n_res, n_kv = kp->n_kv, n_pick = kp->n_pick;
++    const uint32_t nb_s = score->nb[0], nb_b0 = blocks->nb[0], nb_b1 = blocks->nb[1], span = (n_blk - 1) * nb_b0;
++    const uint32_t n_sel = n_top * n_blk;
++
++    // the chunk's picks, of those with entries in the list
++    const uint32_t k_fit = n_top < (n_res + n_blk - 1) / n_blk ? n_top : (n_res + n_blk - 1) / n_blk;
++    const uint32_t k0    = n_top * ch / jb->n_chunks;  // n_top <= HTP_TOP_K_ROWS_MAX_TOP: no overflow
++    uint32_t       k1    = n_top * (ch + 1) / jb->n_chunks;
++    k1                   = k1 < k_fit ? k1 : k_fit;
++    const uint32_t n     = k0 < k1 ? k1 - k0 : 0;
++
++    const int32_t * sel = picks;
++    if (n > 0 && (!jb->n_words || !top_k_rows_range(top_k_row, top_k->nb[0], n_top, n_pick, bits, jb->n_words, k0, k1, picks))) {
++        for (uint32_t k = 0; k < n_top; ++k) {
++            picks[k] = *(const int32_t *) (top_k_row + k * top_k->nb[0]);
++        }
++        top_k_rows_sort(picks, n_top);
++        sel = picks + k0;
++    }
++
++    // each live pick reads a score and a block, scattered over the cache's size: their lines are dropped together
++    // under one barrier, then all asked for, so the misses overlap (and those of the other jobs)
++    for (uint32_t k = 0; k < n; ++k) {
++        const uint32_t p = (uint32_t) sel[k];
++        if (p < n_pick) {
++            const uint8_t * b = blk_base + p * nb_b1;
++            hex_l2drop_line(score_row + p * nb_s);
++            hex_l2drop_line(b);
++            if (top_k_rows_two_lines(b, span)) {
++                hex_l2drop_line(b + span);
++            }
++        }
++    }
++    hex_l2sync();
++    for (uint32_t k = 0; k < n; ++k) {
++        const uint32_t p = (uint32_t) sel[k];
++        if (p < n_pick) {
++            const uint8_t * b = blk_base + p * nb_b1;
++            hex_dcfetch_line(score_row + p * nb_s);
++            hex_dcfetch_line(b);
++            if (top_k_rows_two_lines(b, span)) {
++                hex_dcfetch_line(b + span);
++            }
++        }
++    }
++
++    const uint32_t e0 = k0 * n_blk < n_res ? k0 * n_blk : n_res;
++    uint32_t       e  = e0;
++    for (uint32_t k = 0; k < n; ++k) {
++        const uint32_t p  = (uint32_t) sel[k];
++        const uint32_t ne = n_res - e < n_blk ? n_res - e : n_blk;  // the last pick may be cut by the list's end
++        if (p < n_pick && *(const float *) (score_row + p * nb_s) > -INFINITY) {
++            const uint8_t * b = blk_base + p * nb_b1;
++            for (uint32_t ib = 0; ib < ne; ++ib, b += nb_b0) {
++                const int32_t c = *(const int32_t *) b;
++                top_k_rows_store(di, df, e + ib, (uint32_t) c < n_kv ? c : -1);
++            }
++        } else {
++            for (uint32_t ib = 0; ib < ne; ++ib) {
++                top_k_rows_store(di, df, e + ib, -1);
++            }
++        }
++        e += ne;
++    }
++
++    // the last chunk: the extra cells after all picks' entries, then the padding
++    uint32_t c0 = e0, c1 = e;  // the entries to clean
++    if (ch == jb->n_chunks - 1 && n_sel < n_res) {
++        for (uint32_t x = 0; x < kp->n_extra && n_sel + x < n_res; ++x) {
++            const int32_t c = *(const int32_t *) (extra_row + x * extra->nb[0]);
++            top_k_rows_store(di, df, n_sel + x, (uint32_t) c < n_kv ? c : -1);
++        }
++        for (uint32_t x = n_sel + kp->n_extra; x < n_res; ++x) {
++            top_k_rows_store(di, df, x, -1);
++        }
++        c0 = n > 0 ? c0 : n_sel;
++        c1 = n_res;
++    }
++    if (c1 > c0) {
++        if (di) {
++            hex_l2flush(di + c0, (size_t) (c1 - c0) * sizeof(int32_t));
++        }
++        if (df) {
++            hex_l2flush(df + c0, (size_t) (c1 - c0) * sizeof(uint16_t));
++        }
++    }
++}
++
++static void top_k_rows_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    (void) th;
++    const struct top_k_rows_job * jb    = (const struct top_k_rows_job *) data;
++    int32_t *                     picks = (int32_t *) (jb->spad + (size_t) ith * jb->spad_job);
++    uint32_t *                    bits  = (uint32_t *) ((uint8_t *) picks + jb->spad_picks);
++
++    for (uint32_t u = ith; u < jb->n_rows * jb->n_chunks; u += nth) {
++        top_k_rows_chunk(jb, jb->row_start + u / jb->n_chunks, u % jb->n_chunks, picks, bits);
++    }
++}
++
+ int op_top_k_rows(struct htp_ops_context * octx) {
+     const struct htp_top_k_rows_kernel_params * kp = (const struct htp_top_k_rows_kernel_params *) octx->kernel_params;
+ 
+-    const struct htp_tensor * top_k  = octx->src[0];
+-    const struct htp_tensor * score  = octx->src[1];
+-    const struct htp_tensor * blocks = octx->src[2];
+-    const struct htp_tensor * extra  = octx->src[3];
+-    const struct htp_tensor * dst    = octx->dst;
++    const struct htp_tensor * top_k = octx->src[0];
++    const struct htp_tensor * extra = octx->src[3];
+ 
+     uint32_t row_start = 0;
+     uint32_t n_rows    = kp->n_rows;
+@@ -63,83 +265,58 @@ int op_top_k_rows(struct htp_ops_context * octx) {
+         return HTP_STATUS_OK;
+     }
+ 
+-    const size_t mark  = octx->ddr_spad_used;
+-    int32_t *    picks = (int32_t *) htp_ddr_spad_alloc(octx, (size_t) kp->n_top * sizeof(int32_t));
+-    if (!picks) {
+-        return HTP_STATUS_INTERNAL_ERR;
++    struct top_k_rows_job jb;
++    memset(&jb, 0, sizeof(jb));
++    jb.octx      = octx;
++    jb.kp        = kp;
++    jb.out_i32   = kp->out_f16 ? octx->dsts[1] : octx->dsts[0];
++    jb.out_f16   = kp->out_f16 ? octx->dsts[0] : octx->dsts[1];
++    jb.row_start = row_start;
++    jb.n_rows    = n_rows;
++    jb.n_words   = kp->n_pick <= TOP_K_ROWS_MAX_BITS ? (kp->n_pick + 31) / 32 : 0;
++
++    // chunks of at least TOP_K_ROWS_MIN_CHUNK picks, enough for every thread (or kp->n_threads) to have one
++    uint32_t n_jobs = octx->n_hvx;
++    if (kp->n_threads > 0 && kp->n_threads < n_jobs) {
++        n_jobs = kp->n_threads;
+     }
++    const uint32_t max_chunks = kp->n_top / TOP_K_ROWS_MIN_CHUNK;
++    uint32_t       n_chunks   = (n_jobs + n_rows - 1) / n_rows;
++    n_chunks                  = n_chunks < max_chunks ? n_chunks : max_chunks;
++    n_chunks                  = n_chunks > 0 ? n_chunks : 1;
++    n_jobs                    = n_jobs < n_rows * n_chunks ? n_jobs : n_rows * n_chunks;
+ 
+-    const uint32_t n_sel = kp->n_top * kp->n_blk;
++    // a job's DDR scratch: the picks, then the bitmap; fewer jobs when the scratch runs short
++    const size_t mark = octx->ddr_spad_used;
++    jb.spad_picks     = ((size_t) kp->n_top * sizeof(int32_t) + 127) & ~(size_t) 127;
++    jb.spad_job       = jb.spad_picks + (((size_t) jb.n_words * sizeof(uint32_t) + 127) & ~(size_t) 127);
++    for (; n_jobs > 0 && !jb.spad; --n_jobs) {
++        jb.spad = (uint8_t *) htp_ddr_spad_alloc(octx, jb.spad_job * n_jobs);
++        if (jb.spad) {
++            break;
++        }
++    }
++    if (!jb.spad) {
++        return HTP_STATUS_INTERNAL_ERR;
++    }
++    jb.n_chunks = n_chunks;
+ 
+     for (uint32_t ir = row_start; ir < row_start + n_rows; ++ir) {
+         const uint32_t i1 = ir % kp->ne1;
+         const uint32_t i2 = (ir / kp->ne1) % kp->ne2;
+         const uint32_t i3 = ir / (kp->ne1 * kp->ne2);
+-
+-        const uint8_t * top_k_row = (const uint8_t *) (uintptr_t) top_k->data + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
+-        const uint8_t * score_row = (const uint8_t *) (uintptr_t) score->data + i1 * score->nb[1] + i2 * score->nb[2] + i3 * score->nb[3];
+-        const uint8_t * extra_row = (const uint8_t *) (uintptr_t) extra->data + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3];
+-        uint8_t *       dst_row   = (uint8_t *) (uintptr_t) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+-
+-        top_k_rows_drop(top_k_row, (size_t) kp->n_top * top_k->nb[0]);
+-        for (uint32_t k = 0; k < kp->n_top; ++k) {
+-            picks[k] = *(const int32_t *) (top_k_row + k * top_k->nb[0]);
+-        }
+-        top_k_rows_sort(picks, kp->n_top);
+-        top_k_rows_drop(extra_row, (size_t) kp->n_extra * extra->nb[0]);
+-
+-        // each live pick reads a score and a block, scattered over the cache's size: their lines are dropped together
+-        // under one barrier, then all asked for, so the misses overlap
+-        for (uint32_t k = 0; k < kp->n_top; ++k) {
+-            const int32_t p = picks[k];
+-            if (p >= 0 && (uint32_t) p < kp->n_pick) {
+-                hex_l2drop_line(score_row + (uint32_t) p * score->nb[0]);
+-                hex_l2drop_line((const uint8_t *) (uintptr_t) blocks->data + (uint32_t) p * blocks->nb[1]);
+-                hex_l2drop_line((const uint8_t *) (uintptr_t) blocks->data + (uint32_t) p * blocks->nb[1] + (kp->n_blk - 1) * blocks->nb[0]);
+-            }
+-        }
+-        hex_l2sync();
+-        for (uint32_t k = 0; k < kp->n_top; ++k) {
+-            const int32_t p = picks[k];
+-            if (p >= 0 && (uint32_t) p < kp->n_pick) {
+-                hex_dcfetch_line(score_row + (uint32_t) p * score->nb[0]);
+-                hex_dcfetch_line((const uint8_t *) (uintptr_t) blocks->data + (uint32_t) p * blocks->nb[1]);
+-                hex_dcfetch_line((const uint8_t *) (uintptr_t) blocks->data + (uint32_t) p * blocks->nb[1] + (kp->n_blk - 1) * blocks->nb[0]);
+-            }
+-        }
+-
+-        for (uint32_t e = 0; e < kp->n_res; ++e) {
+-            int32_t c = -1;
+-            if (e < n_sel) {
+-                const int32_t p    = picks[e / kp->n_blk];
+-                const uint32_t ib  = e % kp->n_blk;
+-                bool          live = p >= 0 && (uint32_t) p < kp->n_pick;
+-                if (live) {
+-                    const float *   s = (const float *) (score_row + (uint32_t) p * score->nb[0]);
+-                    const int32_t * b = (const int32_t *) ((const uint8_t *) (uintptr_t) blocks->data + ib * blocks->nb[0] + (uint32_t) p * blocks->nb[1]);
+-                    live = *s > -INFINITY;
+-                    if (live) {
+-                        c = *b;
+-                    }
+-                }
+-            } else if (e < n_sel + kp->n_extra) {
+-                c = *(const int32_t *) (extra_row + (e - n_sel) * extra->nb[0]);
+-            }
+-            if (c < 0 || (uint32_t) c >= kp->n_kv) {
+-                c = -1;
+-            }
+-            if (kp->out_f16) {
+-                ((uint16_t *) dst_row)[e] = c >= 0 ? 0 : TOP_K_ROWS_NINF_F16;
+-            } else {
+-                ((int32_t *) dst_row)[e] = c;
+-            }
+-        }
+-        hex_l2flush(dst_row, (size_t) kp->n_res * (kp->out_f16 ? 2 : 4));
++        top_k_rows_drop((const uint8_t *) (uintptr_t) top_k->data + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3],
++                        (size_t) kp->n_top * top_k->nb[0]);
++        top_k_rows_drop((const uint8_t *) (uintptr_t) extra->data + i1 * extra->nb[1] + i2 * extra->nb[2] + i3 * extra->nb[3],
++                        (size_t) kp->n_extra * extra->nb[0]);
+     }
+ 
++    work_queue_run(octx->ctx->hvx_queue, top_k_rows_thread, &jb, n_jobs);
++
+     htp_ddr_spad_restore(octx, mark);
+ 
+-    FARF(HIGH, "top-k-rows: %u rows of %u (n_top %u n_blk %u n_extra %u n_kv %u) %s\n", n_rows, kp->n_res, kp->n_top,
+-         kp->n_blk, kp->n_extra, kp->n_kv, kp->out_f16 ? "f16" : "i32");
++    FARF(HIGH, "top-k-rows: %u rows of %u (n_top %u n_blk %u n_extra %u n_kv %u)%s%s, %u chunks a row, %u jobs\n", n_rows,
++         kp->n_res, kp->n_top, kp->n_blk, kp->n_extra, kp->n_kv, jb.out_i32 ? " i32" : "", jb.out_f16 ? " f16" : "",
++         n_chunks, n_jobs);
+     return HTP_STATUS_OK;
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/top-k-rows-ops.h b/ggml/src/ggml-hexagon/htp/top-k-rows-ops.h
+index 87ada076d..4b907d659 100644
+--- a/ggml/src/ggml-hexagon/htp/top-k-rows-ops.h
++++ b/ggml/src/ggml-hexagon/htp/top-k-rows-ops.h
+@@ -8,7 +8,8 @@
+ // ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp. src: top_k I32 [n_top, rows], score F32 [n_pick, rows],
+ // blocks I32 [n_blk, n_pick], extra I32 [n_extra, rows]; dst [n_res, rows]: I32 the cells of the live picks in
+ // block order (n_blk each) then the extra cells, -1 for the rest and for cells out of [0, n_kv); F16 the mask of
+-// those entries (0 or -inf).
++// those entries (0 or -inf). Fused with the other type over the same inputs (htp-fusion.cpp): dsts[1] is the list
++// that dsts[0] is not.
+ struct htp_top_k_rows_kernel_params {
+     uint32_t n_kv;
+     uint32_t n_res;
+@@ -19,7 +20,8 @@ struct htp_top_k_rows_kernel_params {
+     uint32_t n_rows;   // dst rows (ne1 * ne2 * ne3)
+     uint32_t ne1;
+     uint32_t ne2;
+-    uint8_t  out_f16;  // else I32
++    uint32_t n_threads; // the most worker jobs, 0: all the threads (GGML_HEXAGON_TKR_THREADS)
++    uint8_t  out_f16;   // dsts[0]: F16, else I32
+ };
+ 
+ #if defined(__cplusplus)
+@@ -28,7 +30,7 @@ static_assert(sizeof(struct htp_top_k_rows_kernel_params) <= 128, "htp_top_k_row
+ _Static_assert(sizeof(struct htp_top_k_rows_kernel_params) <= 128, "htp_top_k_rows_kernel_params is too large for kernel_params blob");
+ #endif
+ 
+-// the picks of one row are sorted in DDR scratch (htp_context ddr_spad): n_top int32
++// each worker job keeps a row's picks in DDR scratch (htp_context ddr_spad): n_top int32, and a bitmap of the blocks
+ #define HTP_TOP_K_ROWS_MAX_TOP (64 * 1024)
+ 
+ #endif // HTP_TOP_K_ROWS_OPS_H
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 83dd3e2f3..a19b8c384 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1340,6 +1340,59 @@ struct test_top_k_rows : public test_top_k_mask {
+     }
+ };
+ 
++// the two lists qwen4exp's decode step builds from the same picks, the F16 mask (first in the model's graph) and the I32
++// list: the Hexagon backend fuses them into one op that writes both, so both are checked. list_first: the other order
++struct test_top_k_rows_pair : public test_top_k_rows {
++    const bool list_first;
++
++    std::vector<ggml_tensor *> verify;
++
++    std::string vars() override {
++        return VARS_TO_STR11(n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, real, list_first);
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
++
++    test_top_k_rows_pair(int64_t n_kv, int64_t n_blk, int64_t n_pick, int64_t n_top, int64_t n_extra, bool score, int64_t nb,
++            int64_t ns, int64_t n_pad, bool real, bool list_first)
++        : test_top_k_rows(GGML_TYPE_I32, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, real), list_first(list_first) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        verify.clear();
++
++        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
++        ggml_set_name(top_k, "top_k");
++        ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
++        ggml_set_name(s, "score");
++        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
++        ggml_set_name(blocks, "blocks");
++        ggml_tensor * extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
++        ggml_set_name(extra, "extra");
++
++        const int64_t n_res = n_top*n_blk + n_extra + n_pad;
++        auto list = [&](ggml_type type) {
++            ggml_tensor * args[] = { top_k, s, blocks, extra };
++            ggml_tensor * t = ggml_custom_4d(ctx, type, n_res, nb, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
++                    const_cast<char *>("ggml_internal_top_k_rows"));
++            const int32_t params[2] = { (int32_t) n_kv, 1 };
++            memcpy(&t->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
++            return t;
++        };
++
++        ggml_tensor * first = list(list_first ? GGML_TYPE_I32 : GGML_TYPE_F16);
++        ggml_set_name(first, "first");
++        if (gf) {
++            ggml_build_forward_expand(gf, first);
++        }
++        ggml_tensor * out = list(list_first ? GGML_TYPE_F16 : GGML_TYPE_I32);
++        ggml_set_name(out, "out");
++
++        verify = { first, out };
++        return out;
++    }
++};
++
+ // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
+ using set_fa_vec_override_t   = void (*)(int, int);
+ using clear_fa_vec_override_t = void (*)(void);
+@@ -1504,6 +1557,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
+         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+     }
++    // the list and its mask of a decode step together (fused on the NPU), both orders
++    for (bool list_first : { false, true }) {
++        test_cases.emplace_back(new test_top_k_rows_pair(92160, 4, 23040, 512, 3, true, 1, 1, 253, true, list_first));
++        test_cases.emplace_back(new test_top_k_rows_pair(92160, 4, 23040, 512, 3, true, 1, 4, 253, true, list_first));
++        test_cases.emplace_back(new test_top_k_rows_pair(8192, 4, 2048, 512, 3, true, 4, 1, 253, false, list_first));
++        test_cases.emplace_back(new test_top_k_rows_pair(256, 4, 64, 16, 3, true, 32, 1, 5, false, list_first));
++        // more picks than blocks: some blocks picked twice
++        test_cases.emplace_back(new test_top_k_rows_pair(512, 8, 16, 32, 7, true, 5, 4, 37, false, list_first));
++    }
+ 
+ #if 0
+     std::uniform_int_distribution<> dist_ne1(1, 50);
