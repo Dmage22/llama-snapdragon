@@ -54,6 +54,11 @@ if [ -f "$here/idx4-q4/build.sh" ]; then
   CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/idx4-q4/build.sh" "$L" "$out/idx4-q4" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/fa-mask-scan/build.sh" ]; then
+  echo "== NPU flash attention: the mask scan's block skip (patch 0012)"
+  CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/fa-mask-scan/build.sh" "$L" "$out/fa-mask-scan" || fails=$((fails + 1))
+fi
+
 if [ -f "$here/top-k-rows/build.sh" ]; then
   echo "== NPU K/V row lists of a decode step (patch 0011)"
   CC="${CC:-$(command -v gcc || command -v clang)}" sh "$here/top-k-rows/build.sh" "$L" "$out/top-k-rows" || fails=$((fails + 1))

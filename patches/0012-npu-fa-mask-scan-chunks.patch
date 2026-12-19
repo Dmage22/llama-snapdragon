@@ -1,0 +1,351 @@
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index 38f29f7e1..9020019ad 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -43,6 +43,8 @@ struct hvx_fa_ddr_spad {
+     __fp16   slopes[512];
+     uint16_t active_blocks[FA_MAX_KV_BLOCKS];
+     uint16_t thread_active_blocks[HTP_MAX_NHVX][FA_MAX_KV_BLOCKS] __attribute__((aligned(128)));
++    uint8_t  block_any[FA_MAX_KV_BLOCKS];                            // fa_scan_active_blocks scratch
++    uint8_t  thread_block_any[HTP_MAX_NHVX][FA_MAX_KV_BLOCKS];
+     float    split_m[HTP_MAX_NHVX][FA_HVX_G_MAX] __attribute__((aligned(128)));
+     float    split_s[HTP_MAX_NHVX][FA_HVX_G_MAX] __attribute__((aligned(128)));
+ };
+@@ -50,9 +52,13 @@ struct hvx_fa_ddr_spad {
+ struct hmx_fa_ddr_spad {
+     uint16_t active_blocks[FA_MAX_KV_BLOCKS];
+     uint32_t tile_mask[FA_MAX_KV_BLOCKS_CMASK][FA_MAX_ROW_TILES];
++    uint8_t  block_any[FA_MAX_KV_BLOCKS];
+     __fp16   slopes[] __attribute__((aligned(128))); // [g_br]
+ };
+ 
++_Static_assert(sizeof(struct hvx_fa_ddr_spad) <= HTP_DDR_SPAD_SIZE, "hvx_fa_ddr_spad exceeds the DDR scratchpad");
++_Static_assert(sizeof(struct hmx_fa_ddr_spad) + 512 * sizeof(__fp16) <= HTP_DDR_SPAD_SIZE, "hmx_fa_ddr_spad exceeds the DDR scratchpad");
++
+ static inline void * fa_get_ddr_spad(const struct htp_ops_context * octx, size_t size) {
+     if (!octx->ctx->ddr_spad_base || octx->ctx->ddr_spad_size < size) {
+         return NULL;
+@@ -256,6 +262,7 @@ static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
+         uint32_t        n_row_tiles,
+         uint32_t        nek1,
+         uint32_t        Bc,
++        uint32_t        col_base,
+         uint32_t        b_start,
+         uint32_t        b_end,
+         uint8_t *       block_any,
+@@ -291,7 +298,7 @@ static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
+ 
+                 #pragma clang loop unroll(disable)
+                 for (uint32_t c = 0u; c < cols; c += 64u) {
+-                    const uint32_t  col_off = col0 + c;
++                    const uint32_t  col_off = col0 - col_base + c;
+                     HVX_Vector      v_diff  = Q6_V_vzero();
+                     HVX_Vector      v_nb_c  = Q6_V_vzero();
+                     const uint8_t * rp      = r_ptr;
+@@ -355,7 +362,7 @@ static __attribute__((noinline)) void fa_scan_mask_strip_hvx(
+         const uint32_t cols = MIN(Bc, nek1 - col0);
+ 
+         for (uint32_t r_off = 0u; r_off < strip_rows; ++r_off) {
+-            const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r_off * row_stride) + col0;
++            const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r_off * row_stride) + (col0 - col_base);
+             HVX_Vector     v_any   = Q6_V_vzero();
+             uint32_t       c       = 0u;
+             for (; c + 64u <= cols; c += 64u) {
+@@ -392,7 +399,9 @@ typedef struct {
+     uint32_t              n_row_tiles;
+     uint32_t              nek1;
+     uint32_t              Bc;
+-    uint32_t              n_kv_blocks;
++    uint32_t              col_base;      // first mask column in m_buf (= b_begin * Bc)
++    uint32_t              b_begin;       // the blocks m_buf covers: [b_begin, b_end)
++    uint32_t              b_end;
+     uint8_t *             block_any;
+     uint32_t              (*tile_mask)[FA_MAX_ROW_TILES];
+     uint8_t *             has_nonbin;
+@@ -418,24 +427,29 @@ static void fa_scan_mask_strip_worker(const htp_thread_t * th, unsigned int n, u
+         const uint32_t r1 = MIN(args->strip_rows, (g0 + per_t) << rshift);
+         fa_scan_mask_strip_hvx(args->m_buf + (size_t) r0 * args->row_stride, args->row_stride,
+                                args->r_base + r0, r1 - r0, args->G, args->n_row_tiles,
+-                               args->nek1, args->Bc, 0u, args->n_kv_blocks,
++                               args->nek1, args->Bc, args->col_base, args->b_begin, args->b_end,
+                                args->block_any, args->tile_mask, nb_p);
+     } else {
+-        const uint32_t per_t = fastdiv(args->n_kv_blocks + n - 1u, &args->div_n);
+-        const uint32_t b0    = i * per_t;
+-        if (b0 >= args->n_kv_blocks) {
++        const uint32_t n_blk = args->b_end - args->b_begin;
++        const uint32_t per_t = fastdiv(n_blk + n - 1u, &args->div_n);
++        const uint32_t b0    = args->b_begin + i * per_t;
++        if (b0 >= args->b_end) {
+             return;
+         }
+-        const uint32_t b1 = MIN(args->n_kv_blocks, b0 + per_t);
++        const uint32_t b1 = MIN(args->b_end, b0 + per_t);
+         fa_scan_mask_strip_hvx(args->m_buf, args->row_stride,
+                                args->r_base, args->strip_rows, args->G, args->n_row_tiles,
+-                               args->nek1, args->Bc, b0, b1,
++                               args->nek1, args->Bc, args->col_base, b0, b1,
+                                args->block_any, args->tile_mask, nb_p);
+     }
+ }
+ 
+ // Scan mask rows [q_start, q_start + n_rows_q) in VTCM-sized strips and build compact list of active KV blocks
+ // plus optional per-row-tile column masks and binary-mask detection.
++// block_any: n_kv_blocks bytes of scratch (kept off the stack: a 2048-block flag array does not fit the 16 KB
++// worker stacks comfortably). Without tile masks a mask row longer than the VTCM scratch is scanned in column
++// chunks of whole Bc blocks (a decode mask over 92K cells is 180 KB, the HVX scratch 64 KB); with tile masks
++// the whole row must fit, else every block is taken.
+ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+         dma_queue *               dma_q,
+         work_queue_t              wp,
+@@ -452,6 +466,7 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+         uint32_t                  n_kv_blocks,
+         void *                    vtcm_scratch,
+         size_t                    scratch_bytes,
++        uint8_t *                 block_any,
+         uint16_t *                active_blocks,
+         uint32_t                  (*tile_mask)[FA_MAX_ROW_TILES],
+         bool *                    mask_is_binary_out) {
+@@ -464,7 +479,14 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+         *mask_is_binary_out = false;
+     }
+ 
++    // blocks per column chunk: all of them when a row-tile's rows fit the scratch
++    uint32_t chunk_blocks = n_kv_blocks;
+     if ((size_t) rows_per_rtile * row_stride > scratch_bytes) {
++        const size_t blk_bytes = hex_round_up((size_t) Bc * sizeof(__fp16), 128);
++        chunk_blocks = (tile_mask == NULL && blk_bytes <= scratch_bytes) ? (uint32_t) (scratch_bytes / blk_bytes) : 0u;
++    }
++
++    if (chunk_blocks == 0u) {
+         #pragma clang loop vectorize(disable)
+         for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+             active_blocks[b] = (uint16_t) b;
+@@ -475,15 +497,6 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+         return n_kv_blocks;
+     }
+ 
+-    uint32_t max_strip_rows = hex_align_up(n_rows_q, rows_per_rtile);
+-    while (max_strip_rows > rows_per_rtile && (size_t) max_strip_rows * row_stride > scratch_bytes) {
+-        max_strip_rows = (max_strip_rows >> 1) & ~(rows_per_rtile - 1u);
+-        if (max_strip_rows < rows_per_rtile) {
+-            max_strip_rows = rows_per_rtile;
+-        }
+-    }
+-
+-    uint8_t block_any[FA_MAX_KV_BLOCKS];
+     if (tile_mask) {
+         for (uint32_t b = 0u; b < n_kv_blocks; ++b) {
+             memset(tile_mask[b], 0, n_row_tiles * sizeof(uint32_t));
+@@ -493,46 +506,66 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
+     }
+ 
+     uint8_t has_nonbin = 0u;
+-    for (uint32_t r_base = 0u; r_base < n_rows_q; r_base += max_strip_rows) {
+-        const uint32_t   strip_rows = MIN(max_strip_rows, n_rows_q - r_base);
+-        const dma_addr_t m_src      = mask->data + (uint64_t) (q_start + r_base) * mask->nb[1] + im2 * mask->nb[2] + im3 * mask->nb[3];
+-        dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), row_stride, mask->nb[1], row_bytes, strip_rows);
+-        const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+-
+-        const uint32_t n_rgrp     = g_pow2_tile ? ((strip_rows + rows_per_rtile - 1u) >> __builtin_ctz(rows_per_rtile)) : 1u;
+-        const bool     split_rows = g_pow2_tile && (n_rgrp >= n_kv_blocks);
+-        const uint32_t n_work     = split_rows ? n_rgrp : n_kv_blocks;
+-        const uint32_t n_use      = (wp && n_hvx > 1u && (size_t) strip_rows * nek1 >= 8192u) ? MIN(n_hvx, n_work) : 1u;
+-
+-        if (n_use > 1u) {
+-            uint8_t nb_arr[HTP_MAX_NHVX];
+-            memset(nb_arr, 0, n_use);
+-            fa_scan_mask_args_t sargs = {
+-                .m_buf          = m_buf,
+-                .row_stride     = row_stride,
+-                .r_base         = r_base,
+-                .strip_rows     = strip_rows,
+-                .rows_per_rtile = rows_per_rtile,
+-                .G              = G,
+-                .n_row_tiles    = n_row_tiles,
+-                .nek1           = nek1,
+-                .Bc             = Bc,
+-                .n_kv_blocks    = n_kv_blocks,
+-                .block_any      = block_any,
+-                .tile_mask      = tile_mask,
+-                .has_nonbin     = mask_is_binary_out ? nb_arr : NULL,
+-                .split_rows     = split_rows,
+-                .div_n          = init_fastdiv_values(n_use),
+-            };
+-            work_queue_run(wp, fa_scan_mask_strip_worker, &sargs, n_use);
+-            if (mask_is_binary_out) {
+-                for (uint32_t t = 0u; t < n_use; ++t) {
+-                    has_nonbin |= nb_arr[t];
++    for (uint32_t cb0 = 0u; cb0 < n_kv_blocks; cb0 += chunk_blocks) {
++        const uint32_t cb1        = MIN(n_kv_blocks, cb0 + chunk_blocks);
++        const uint32_t col_base   = cb0 * Bc;
++        const uint32_t c_cols     = MIN(nek1, cb1 * Bc) - col_base;
++        const size_t   c_bytes    = (size_t) c_cols * sizeof(__fp16);
++        const size_t   c_stride   = hex_round_up(c_bytes, 128);
++
++        uint32_t max_strip_rows = hex_align_up(n_rows_q, rows_per_rtile);
++        while (max_strip_rows > rows_per_rtile && (size_t) max_strip_rows * c_stride > scratch_bytes) {
++            max_strip_rows = (max_strip_rows >> 1) & ~(rows_per_rtile - 1u);
++            if (max_strip_rows < rows_per_rtile) {
++                max_strip_rows = rows_per_rtile;
++            }
++        }
++
++        for (uint32_t r_base = 0u; r_base < n_rows_q; r_base += max_strip_rows) {
++            const uint32_t   strip_rows = MIN(max_strip_rows, n_rows_q - r_base);
++            const dma_addr_t m_src      = mask->data + (uint64_t) (q_start + r_base) * mask->nb[1] + im2 * mask->nb[2] + im3 * mask->nb[3] +
++                                          (uint64_t) col_base * sizeof(__fp16);
++            dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), c_stride, mask->nb[1], c_bytes, strip_rows);
++            const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
++
++            const uint32_t n_cblk     = cb1 - cb0;
++            const uint32_t n_rgrp     = g_pow2_tile ? ((strip_rows + rows_per_rtile - 1u) >> __builtin_ctz(rows_per_rtile)) : 1u;
++            const bool     split_rows = g_pow2_tile && (n_rgrp >= n_cblk);
++            const uint32_t n_work     = split_rows ? n_rgrp : n_cblk;
++            const uint32_t n_use      = (wp && n_hvx > 1u && (size_t) strip_rows * c_cols >= 8192u) ? MIN(n_hvx, n_work) : 1u;
++
++            if (n_use > 1u) {
++                uint8_t nb_arr[HTP_MAX_NHVX];
++                memset(nb_arr, 0, n_use);
++                fa_scan_mask_args_t sargs = {
++                    .m_buf          = m_buf,
++                    .row_stride     = c_stride,
++                    .r_base         = r_base,
++                    .strip_rows     = strip_rows,
++                    .rows_per_rtile = rows_per_rtile,
++                    .G              = G,
++                    .n_row_tiles    = n_row_tiles,
++                    .nek1           = nek1,
++                    .Bc             = Bc,
++                    .col_base       = col_base,
++                    .b_begin        = cb0,
++                    .b_end          = cb1,
++                    .block_any      = block_any,
++                    .tile_mask      = tile_mask,
++                    .has_nonbin     = mask_is_binary_out ? nb_arr : NULL,
++                    .split_rows     = split_rows,
++                    .div_n          = init_fastdiv_values(n_use),
++                };
++                work_queue_run(wp, fa_scan_mask_strip_worker, &sargs, n_use);
++                if (mask_is_binary_out) {
++                    for (uint32_t t = 0u; t < n_use; ++t) {
++                        has_nonbin |= nb_arr[t];
++                    }
+                 }
++            } else {
++                fa_scan_mask_strip_hvx(m_buf, c_stride, r_base, strip_rows, G, n_row_tiles, nek1, Bc, col_base, cb0, cb1,
++                                       block_any, tile_mask, mask_is_binary_out ? &has_nonbin : NULL);
+             }
+-        } else {
+-            fa_scan_mask_strip_hvx(m_buf, row_stride, r_base, strip_rows, G, n_row_tiles, nek1, Bc, 0u, n_kv_blocks,
+-                                   block_any, tile_mask, mask_is_binary_out ? &has_nonbin : NULL);
+         }
+     }
+ 
+@@ -1807,7 +1840,8 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
+             if (!factx->shared_active_blocks && mp_base != prev_mp_base) {
+                 n_active_blocks = fa_scan_active_blocks(
+                     dma_q, NULL, 1u, mask, iq1, 1, 1, 1, im2, im3, nek1, FLASH_ATTN_BLOCK_SIZE,
+-                    factx->n_blocks, spad_k, factx->size_k_block * 2, thread_active_blocks, NULL, NULL);
++                    factx->n_blocks, spad_k, factx->size_k_block * 2, factx->ddr->thread_block_any[ith], thread_active_blocks,
++                    NULL, NULL);
+                 prev_mp_base = mp_base;
+             }
+         }
+@@ -5806,7 +5840,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+             if (mask && factx.mask_broadcast && (use_tile_cmask || factx.n_kv_blocks > 1u)) {
+                 n_active_blocks = fa_scan_active_blocks(
+                     dma_q, octx->ctx->hvx_queue, factx.n_hvx, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
+-                    factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
++                    factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, ddr->block_any, active_blocks,
+                     use_tile_cmask ? ddr->tile_mask : NULL,
+                     use_tile_cmask ? &mask_is_binary : NULL);
+             } else {
+@@ -6455,7 +6489,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+             octx->ctx->dma[0], octx->ctx->hvx_queue, octx->ctx->n_hvx, mask, 0, 1, 1, 1, 0, 0,
+             (octx->src[5] && octx->src[5]->data) ? octx->src[5]->ne[0] : k->ne[1],  // the list length with K/V rows
+             FLASH_ATTN_BLOCK_SIZE,
+-            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks, NULL, NULL);
++            factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->block_any, factx.ddr->active_blocks, NULL, NULL);
+         factx.shared_active_blocks = true;
+     }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+index 4d9e0c320..6846addc6 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+@@ -201,7 +201,8 @@ struct hmx_fa_vtcm_layout {
+     size_t total_bytes;
+ };
+ 
+-#define FA_MAX_KV_BLOCKS       1024
++// 2048 HVX blocks of 64 = 131,072 cells: a masked decode over a 92K cache (1,440 blocks) stays on the NPU
++#define FA_MAX_KV_BLOCKS       2048
+ #define FA_MAX_KV_BLOCKS_CMASK 512
+ #define FA_MAX_ROW_TILES       128
+ 
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 711d2d914..83dd3e2f3 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -596,7 +596,7 @@ struct test_flash_attn_ext_rows : public test_case {
+         }
+ 
+         for (int64_t s = 0; s < ns && !grouped; ++s) {
+-            if (!this->rows) {
++            if (!this->rows && n_res >= kv) {
+                 for (int64_t i = 0; i < kv; ++i) {
+                     rows[s * n_col + i] = int32_t(i);
+                 }
+@@ -610,15 +610,24 @@ struct test_flash_attn_ext_rows : public test_case {
+                     const int64_t j = i + next() % (n_blocks - i);
+                     std::swap(blocks[i], blocks[j]);
+                 }
+-                int64_t e = 0;
++                std::vector<int32_t> cells;
+                 for (int64_t p = 0; p < n_picks; ++p) {
+                     for (int64_t c = 0; c < kpool; ++c) {
+-                        rows[s * n_res + e++] = int32_t(blocks[p] * kpool + c);
++                        cells.push_back(int32_t(blocks[p] * kpool + c));
+                     }
+                 }
+                 // the tail: single cells here and there
+                 for (int64_t t = 0; t < n_tail; ++t) {
+-                    rows[s * n_res + e++] = int32_t(next() % kv);
++                    cells.push_back(int32_t(next() % kv));
++                }
++                // with a list the cells are its entries; without one and n_res < kv, the same picks drawn into the
++                // cache-wide mask (a decode token's k-pool selection without row lists: ~2K live cells of the cache)
++                for (size_t e = 0; e < cells.size(); ++e) {
++                    if (this->rows) {
++                        rows[s * n_res + e] = cells[e];
++                    } else {
++                        rows[s * n_col + cells[e]] = cells[e];
++                    }
+                 }
+             }
+ 
+@@ -1777,6 +1786,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 8, 1, 4096, 4, type_KV, 0, 1, false));
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 8, 1, 4096, 4, type_KV, 0, 16, false));
+     }
++    // a decode token's k-pool selection as a mask over the whole cache (rows off: 2,052 picked cells of 4 and a tail,
++    // the rest -inf): past 32K cells the mask row outgrows the HVX kernel's 64 KB scan scratch, past 64K the block count
++    // the old 1,024-block limit allowed
++    for (int64_t kv : { 30720, 56320, 92160 }) {
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, kv, 1, 1, 2736, 4, GGML_TYPE_Q8_0, 0, 1, false));
++    }
+ 
+     // KV-head counts that do not divide the device count
+     for (int hs : { 128, 256, 512, }) {
+@@ -2374,6 +2389,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));
+     // a prompt ubatch at 30K as the phone runs it: 128 groups of 8 over qwen4exp's lists
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 30720, 8, 128, 8 * 2304, 4, GGML_TYPE_Q8_0, 0, 1, true, true));
++    // the same decode without row lists: the k-pool selection as a mask over the whole cache
++    for (int64_t kv : { 30720, 56320, 92160 }) {
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, kv, 1, 1, 2736, 4, GGML_TYPE_Q8_0, 0, 1, false));
++    }
+ 
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));

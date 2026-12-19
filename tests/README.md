@@ -89,6 +89,11 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   2,000 rows (1, 3, 4, 7 and 8 blocks; f32 and f16; small, large, all-negative and all-zero blocks) must match
   byte for byte. A one-byte slip of the nibble packing fails 1,998 of them, and taking the positive value on a
   tie of +a and -a fails 10 (f16 rows, where ties happen).
+- `fa-mask-scan/build.sh` (patch 0012): the masked flash attention's block skip (`fa_scan_mask_strip_hvx`,
+  `fa_scan_active_blocks`, cut out of `htp/flash-attn-ops.c`) against a plain reference: the active blocks and tile
+  masks for k-pool masks (2,051 live cells in groups of 4) over decode caches of 8K-92K cells with the HVX decode's
+  64 KB scratch, prompt strips, and the HMX tile-mask path. In a git tree with 11c9547cc it also runs the scan
+  before 0012, which reports every block active past 32,768 cells.
 - `top-k-rows/build.sh` (patch 0011): the NPU's K/V row lists of a decode step (`op_top_k_rows`,
   `htp/top-k-rows-ops.c`, compiled as shipped with stand-ins for the runtime in `stub/`) against the CPU op it
   replaces (`ggml_compute_forward_top_k_rows`, n_group 1, transcribed): every entry of the I32 list and the F16

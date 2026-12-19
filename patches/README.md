@@ -214,3 +214,14 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   rest. The scattered score and block lines are dropped under one barrier and prefetched together; the output is
   cleaned for the flash attention's DMA. The grouped lists of several rows stay on the CPU.
   - test-backend-ops: the decode lists at -c 92160, one sequence and four (`-o ggml_internal_top_k_rows`).
+- `0012-npu-fa-mask-scan-chunks.patch`: a masked decode (rows off) runs the HVX flash attention over 64-cell blocks,
+  skipping those the mask leaves all -inf. The skip list came from `fa_scan_active_blocks`, which DMAs the whole
+  mask row into a 64 KB VTCM scratch and marked every block active when the row did not fit: past 32,768 cells the
+  k-pool mask's ~2K live cells saved nothing (~173 of 480 blocks computed at 30K, all 880 at 55K: 13.75 -> 69.8 ms
+  a token on the phone, the same 5.08x). Past 65,536 cells the 1,024-block limit sent the op to the CPU.
+  - The scan reads a longer row in column chunks of whole blocks (tile masks still need the whole row and fall
+    back as before); below the limit it is unchanged. Its block flags move from the stack to the DDR scratch.
+  - `FA_MAX_KV_BLOCKS` 1,024 -> 2,048 (131,072 cells of HVX blocks); the DDR scratch structs grow to ~57 KB (HVX)
+    and ~268 KB (HMX) of 512 KB, under static asserts.
+  - test-backend-ops: rows=0 cases with n_res < kv draw the k-pool picks into the cache-wide mask; masked decode
+    at 30,720, 56,320 and 92,160 cells (`-o FLASH_ATTN_EXT -p n_res=2736`, eval and perf).
