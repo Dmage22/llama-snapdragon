@@ -1,0 +1,15 @@
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index 079c1625f..b4ff3e7de 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -1890,6 +1890,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     if (kld.count < 100) return; // we do not wish to do statistics on so few values
+ 
++    // LLAMA_KLD_DUMP=<file>: the per-token KLD as raw f32, in scoring order (chunk by chunk, from position n_ctx/2)
++    if (const char * dump = getenv("LLAMA_KLD_DUMP")) {
++        if (FILE * f = fopen(dump, "wb")) { fwrite(kld_values.data(), sizeof(float), kld_values.size(), f); fclose(f); }
++    }
+     std::sort(kld_values.begin(), kld_values.end());
+     std::sort(p_diff_values.begin(), p_diff_values.end());
+ 

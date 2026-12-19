@@ -182,3 +182,6 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     reads were there.
   - test-backend-ops: `SET_ROWS_KPOOL`, the cache as qwen4exp writes it (packed rows, the pooled half through a
     strided view, both halves gathered) for f16, q8_0 and q4_0, d = 64, 128, 160.
+- `0007-perplexity-kld-dump.patch`: `LLAMA_KLD_DUMP=<file>` makes llama-perplexity's `--kl-divergence` write
+  the per-token KLD (raw f32, chunk by chunk, positions n_ctx/2 to n_ctx - 2), to split a run by position.
+  Off unless set.
