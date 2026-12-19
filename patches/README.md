@@ -199,3 +199,10 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   while decode is 9 % faster with rows. The prompt graph and compute buffer are the rows-off ones, so the MoE cache's
   spare is too. With several sequences the spare and borrow also reserve the one-sequence small graph (masked where
   the all-sequence one takes rows) and keep the larger. `GGML_HEXAGON_FA_ROWS` stays the switch.
+- `0010-npu-dma-ring-1024.patch`: each thread's DMA ring holds 1,024 descriptors (`HTP_DMA_QUEUE_CAPACITY` in
+  `main.c`, 256 before). A decode tile of a row list (Bc 768) has up to 192 runs, and with the other tiles in flight
+  a 256 ring left too little room past 0008's reserve: 64-75 % of decode tiles were copied in place with scattered
+  picks, 3-36 % with clustered ones (`tests/fa-rows/decode.c`). At 1,024 none are; the deepest fill is 766. It costs
+  768 x 40 bytes (v79) or 48 (v81) more DDR per thread, under 0.25 MB for 6 threads.
+  - test-backend-ops: rows decode, the q4_0 indexer (23,040 pooled keys) and the prompt's top-k mask at a 90K
+    cache (-c 92160).

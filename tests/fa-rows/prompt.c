@@ -104,7 +104,7 @@ static void one(uint32_t bc, uint32_t cells, float noise, int mode, uint32_t ub)
         if (any) act[n++] = b;
         if (runs > max_runs_seen) max_runs_seen = runs;
     }
-    memset(&q, 0, sizeof(q)); q.cap = 256; q.seed = 3 + cases;
+    memset(&q, 0, sizeof(q)); q.cap = RING_CAP; q.seed = 3 + cases;
     emu_mode = mode; emu_underflow = 0; emu_dropped = 0; bad_here = 0;
 
     push_one(o_dst, o_src);                               // the prologue's dummy O writeback

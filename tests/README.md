@@ -80,7 +80,10 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   prefetch, which `build.sh` requires. `prompt.c` replays a prompt ubatch through HMX's pipelined loop at the
   phone's sizes (Bc 768-2,048, lists of 18,432 built like qwen4exp's grouped ones, caches of 2,048-30,720 cells),
   on a ring that holds capacity - 1 and drops a push into a full ring, as the real one does: every pop its tile,
-  nothing dropped. The source before patch 0008 fails 27 of its 960 cases.
+  nothing dropped. The source before patch 0008 fails 27 of its 960 cases. `decode.c` does the same for a decode
+  token (a 2,304-entry list, Bc 768) at caches of 8K-96K cells with scattered or clustered picks, and prints the
+  share of tiles copied in place and the ring's deepest fill at a 256 ring and the shipped one. The ring's size is
+  read from `main.c` (`HTP_DMA_QUEUE_CAPACITY`, patch 0010; 256 before) and every test uses it.
 - `idx4-q4/build.sh` (patch 0006): the NPU's q4_0 row quantizers (`hvx_quantize_row_q4_0_f32` / `_f16`, cut out
   of `htp/hvx-quant.h` at build time) with the intrinsics they use emulated, against ggml's `quantize_row_q4_0_ref`:
   2,000 rows (1, 3, 4, 7 and 8 blocks; f32 and f16; small, large, all-negative and all-zero blocks) must match

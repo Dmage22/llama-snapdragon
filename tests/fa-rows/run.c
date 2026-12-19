@@ -153,6 +153,7 @@ int main(void) {
                     one(kind, 7, layouts[ri][0], layouts[ri][1], ik2, mode, 256, 0);          // a tail block
                     one(kind, BLOCK, layouts[ri][0], layouts[ri][1], ik2, mode, 256, 250);    // nearly full: short lists still by DMA,
                     one(kind, BLOCK, layouts[ri][0], layouts[ri][1], ik2, mode, 4, 0);        // long ones by copies
+                    one(kind, BLOCK, layouts[ri][0], layouts[ri][1], ik2, mode, RING_CAP, RING_CAP - 70);  // the shipped ring, nearly full
                 }
             }
         }

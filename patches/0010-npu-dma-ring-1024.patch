@@ -1,0 +1,81 @@
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 2f5de99c6..672635864 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -35,6 +35,12 @@
+ #include "htp-fence.h"
+ 
+ #define DMA_PROXY_CAPACITY     64
++// descriptors in each thread's DMA ring (it holds one less). Flash attention over K/V row lists queues one descriptor
++// per run of a tile's list and copies the rows in place when the runs would leave under FA_ROWS_RING_RESERVE free
++// (fa_push_rows_tile). A decode tile (Bc 768 of a token's 2,304 entries) has up to 192 runs of 4-cell picks, past
++// 256's room once picks scatter (deep caches); with K and V of two blocks ahead in flight that is up to ~790
++// descriptors plus the reserve, so 1,024 sends every tile by DMA. About 40-48 bytes a descriptor, in DDR.
++#define HTP_DMA_QUEUE_CAPACITY 1024
+ #define DMA_PROXY_STACK_SIZE   16384
+ #define HMX_QUEUE_CAPACITY     128
+ #define HMX_QUEUE_STACK_SIZE   16384
+@@ -531,7 +537,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     size_t size_dma = 0;
+     for (uint32_t i = 0; i < n_threads; i++) {
+         size_dma  = hex_align_up(size_dma, dma_queue_alignof());
+-        size_dma += dma_queue_sizeof(256);
++        size_dma += dma_queue_sizeof(HTP_DMA_QUEUE_CAPACITY);
+     }
+     offset = offset_dma + size_dma;
+ 
+@@ -675,11 +681,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+ 
+     // Initialize DMA queues
+     uint8_t * dma_ptr_curr = (uint8_t *) ((uintptr_t) block + offset_dma);
+-    size_t size_dma_q = dma_queue_sizeof(256);
++    size_t size_dma_q = dma_queue_sizeof(HTP_DMA_QUEUE_CAPACITY);
+ 
+     for (int i = 0; i < ctx->n_threads; i++) {
+         dma_ptr_curr = (uint8_t *) hex_align_up((uintptr_t) dma_ptr_curr, dma_queue_alignof());
+-        ctx->dma[i] = dma_queue_init(dma_ptr_curr, 256, &ctx->trace[i]);
++        ctx->dma[i] = dma_queue_init(dma_ptr_curr, HTP_DMA_QUEUE_CAPACITY, &ctx->trace[i]);
+         dma_ptr_curr += size_dma_q;
+     }
+ 
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 631631662..e8e646780 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1444,6 +1444,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4));
+         test_cases.emplace_back(new test_top_k_mask(type, 4096, 4, 1024, 512, 3, true, 1));
+         test_cases.emplace_back(new test_top_k_mask(type, 4096, 4, 1024, 512, 3, true, 64, 1, 2));
++        // the prompt's mask at a 90K cache (prompts take it since patch 0009): 23,040 pool blocks, a 512-row ubatch
++        test_cases.emplace_back(new test_top_k_mask(type, 92160, 4, 23040, 512, 3, true, 512));
+         // cells without scores (DSA)
+         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
+         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 64, 0, false, 7, 1, 3));
+@@ -1746,6 +1748,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 3072, 8, 4, 8 * 2304, 4, type_KV, 1, 1, true, true));
+         test_cases.emplace_back(new test_flash_attn_ext_rows(128, 128, 8, 2, 2048, 3, 3, 768, 4, type_KV));        // other sizes, a short group
++        // decode at a 90K cache (-c 92160): the list stays 2,304 entries, the cells (and the row offsets) reach 92,159
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 92160, 1, 1, 2304, 4, type_KV));
+     }
+     // the same shape back to back with different lists: buffers of one size are likely handed out again at the same
+     // addresses, so a backend that reads a list through stale cache lines gets the previous case's list
+@@ -2343,6 +2347,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
+         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
+     }
++    // qwen4exp's indexer at a 90K cache: 23,040 pooled keys in q4_0, a decode token and a prompt ubatch
++    for (int bs : { 1, 512 }) {
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, 23040, bs, 1, 1, GGML_TYPE_Q4_0));
++    }
+ 
+     // Aligned strided views use the fast kernels; unaligned views use the fallback.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
+@@ -2359,6 +2367,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+ 
+     // flash attention over K/V row lists, the phone's shapes: one decode token over an 80K cache, a prompt list of 8 tokens
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 1, 1, 2304, 4, GGML_TYPE_Q8_0));
++    test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 92160, 1, 1, 2304, 4, GGML_TYPE_Q8_0));
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));
+     // a prompt ubatch at 30K as the phone runs it: 128 groups of 8 over qwen4exp's lists
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 30720, 8, 128, 8 * 2304, 4, GGML_TYPE_Q8_0, 0, 1, true, true));

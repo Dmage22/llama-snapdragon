@@ -65,7 +65,11 @@ static inline void hex_l2flush(void * addr, size_t size) {
 
 // ---- the DMA queue ----
 typedef struct { dma_data d; size_t ds, ss, row, n; int done; } emu_desc;
-#define EMU_CAP 512
+#define EMU_CAP 2048  // room for any ring the tests make
+// the ring the kernels get (main.c's HTP_DMA_QUEUE_CAPACITY, passed by build.sh); 256 before it was a constant
+#ifndef RING_CAP
+#define RING_CAP 256
+#endif
 typedef struct { emu_desc r[EMU_CAP]; unsigned push, pop, seed; size_t cap; } dma_queue;
 
 static inline unsigned emu_rand(unsigned * s) { *s = *s * 1103515245u + 12345u; return (*s >> 16) & 0x7fff; }

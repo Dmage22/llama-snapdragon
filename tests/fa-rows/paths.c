@@ -160,7 +160,7 @@ static void one(int path, bool with_list, const uint32_t * act, uint32_t n, bool
             }
     if (with_list) gen_list();
     memset(kt, 0xA5, sizeof(kt)); memset(vt, 0xA5, sizeof(vt));
-    memset(&q, 0, sizeof(q)); q.cap = 256; q.seed = 3 + cases;
+    memset(&q, 0, sizeof(q)); q.cap = RING_CAP; q.seed = 3 + cases;
     emu_mode = mode; emu_underflow = 0; emu_dropped = 0; bad_here = 0;
 
     if (path == 0) path_hvx(act, n, mask, 8);
