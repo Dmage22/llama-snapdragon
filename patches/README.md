@@ -315,3 +315,9 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     entries, the job counts and a scratch for two jobs; the cache model's buffers are line aligned. 23 mutations: 18
     caught, the 5 left change only speed or redundant work. test-backend-ops: the pair at -c 92160 (one sequence and
     four), 8192 x 4 rows and two small shapes (one with blocks picked twice), both orders (`-o ggml_internal_top_k_rows`).
+- `0018-npu-top-k-small-f16.patch`: 0016's one-row TOP_K scan required an F32 row, but the prediction's router output
+  is F16 on the NPU (the phone's profile: `TOP_K ... 256:1 -> 16:1 | f16 -> i32`), so its 39 top-ks a token took the
+  generic path (~40 us each, +0.8 ms a token against the argsort). An F16 row is now DMA'd as 2-byte values and
+  widened in place to F32 (`sort_unpack_f16_to_f32_inplace`, the generic path's own helper, which already handled
+  these rows correctly) in the values area, which the layout sizes in floats whatever the type; the path also checks
+  that the widened row's whole vectors fit before the indices. Host test `top-k-small`: the gate takes F16 rows.

@@ -113,11 +113,11 @@ int main(void) {
             }
         }
     }
-    // the path's gate: one F32 row of at most 256, k at most 16 and below n
+    // the path's gate: one F32 or F16 row (0018) of at most 256, k at most 16 and below n
     struct htp_tensor f32 = { HTP_TYPE_F32 }, f16 = { HTP_TYPE_F16 };
     const bool gate_ok = top_k_small_ok(&f32, 1, 256, 16) && top_k_small_ok(&f32, 1, 17, 16) && !top_k_small_ok(&f32, 2, 256, 16) &&
         !top_k_small_ok(&f32, 1, 257, 16) && !top_k_small_ok(&f32, 1, 256, 17) && !top_k_small_ok(&f32, 1, 16, 16) &&
-        !top_k_small_ok(&f16, 1, 256, 16);
+        top_k_small_ok(&f16, 1, 256, 16) && !top_k_small_ok(&f16, 2, 256, 16);
     for (int p = 0; p < P_N; ++p) printf("  %-14s %s\n", pname[p], fails_p[p] ? "FAIL" : "ok");
     printf("top_k_scan, one row of n <= 256, k <= 16: %ld cases, %ld mismatches; gate %s\n", cases, fails, gate_ok ? "ok" : "WRONG");
     return fails == 0 && gate_ok ? 0 : 1;
