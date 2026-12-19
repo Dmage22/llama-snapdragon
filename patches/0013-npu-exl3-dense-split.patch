@@ -1,0 +1,242 @@
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.c b/ggml/src/ggml-hexagon/htp/exl3-ops.c
+index 9553b9b42..fbdd1248f 100644
+--- a/ggml/src/ggml-hexagon/htp/exl3-ops.c
++++ b/ggml/src/ggml-hexagon/htp/exl3-ops.c
+@@ -16,6 +16,7 @@
+ // decoded into HMX tiles, and every 32 rows go through them.
+ 
+ #include <HAP_farf.h>
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <string.h>
+ 
+@@ -131,15 +132,16 @@ static void exl3_make_x(struct exl3_scratch * s, uint32_t k, const uint8_t * sc,
+     exl3_quant(s->xh[0], (int) k, amax, 0, xrep, &s->xq);
+ }
+ 
+-// y' = sum over the blocks of one column group, read one by one through next(); then y = H y' * q * svh -> o
++// s->acc = y' of blocks [b0, b0 + n_b) of one column group, read one by one through next(): int32 sums, 16 vectors a
++// row of x', which add up across slices of a group to exactly the group's
+ typedef const uint8_t * (*exl3_next_fn)(void * stream);
+-static void exl3_decode_group(struct exl3_scratch * s, const HVX_Vector * xrep, const struct exl3_kernels * kern, uint32_t k, uint32_t per_cg,
+-                              exl3_next_fn next, void * stream, const HVX_Vector * svh, HVX_Vector * o) {
++static void exl3_decode_acc(struct exl3_scratch * s, const HVX_Vector * xrep, const struct exl3_kernels * kern, uint32_t k, uint32_t b0, uint32_t n_b,
++                            exl3_next_fn next, void * stream) {
+     const struct exl3_xq * xq = &s->xq;
+     for (int i = 0; i < 16 * xq->rows; ++i) {
+         s->acc[i] = Q6_V_vzero();
+     }
+-    for (uint32_t b = 0; b < per_cg; ++b) {
++    for (uint32_t b = b0; b < b0 + n_b; ++b) {
+         const HVX_Vector * gw = (const HVX_Vector *) next(stream);
+         const int32_t *    xr = (const int32_t *) xrep + b * EXL3_BLOCK_ROWS * 16;
+         if (xq->rows == 1) {
+@@ -151,6 +153,11 @@ static void exl3_decode_group(struct exl3_scratch * s, const HVX_Vector * xrep,
+             kern->two(gw, xr, (int) k, EXL3_BLOCK_ROWS, s->acc);
+         }
+     }
++}
++
++// y = H s->acc * q * svh -> o
++static void exl3_finish_group(struct exl3_scratch * s, const HVX_Vector * svh, HVX_Vector * o) {
++    const struct exl3_xq * xq = &s->xq;
+     // sum x' * (bytesum - 510), the two rows joined before the conversion to float: 15 + 1 bits of x' times a
+     // centred sum stay well inside 32 bits, whatever the uncentred sums did on the way
+     const HVX_Vector off0 = Q6_V_vsplat_R(EXL3_SUM_MID * xq->sum[0]), off1 = Q6_V_vsplat_R(xq->rows == 2 ? EXL3_SUM_MID * xq->sum[1] : 0);
+@@ -168,6 +175,13 @@ static void exl3_decode_group(struct exl3_scratch * s, const HVX_Vector * xrep,
+     }
+ }
+ 
++// a whole column group: its per_cg blocks, then y -> o
++static void exl3_decode_group(struct exl3_scratch * s, const HVX_Vector * xrep, const struct exl3_kernels * kern, uint32_t k, uint32_t per_cg,
++                              exl3_next_fn next, void * stream, const HVX_Vector * svh, HVX_Vector * o) {
++    exl3_decode_acc(s, xrep, kern, k, 0, per_cg, next, stream);
++    exl3_finish_group(s, svh, o);
++}
++
+ #define EXL3_HMX_OUT_SCALE 0x3000  // fp16 0.125, the factor HMX applies to its sums; undone by the output's factor
+ 
+ // x' of rows t, t + 1 (s->x[0], s->x[1]) scaled to [-1, 1] into activation tiles. undo gets the factors that take it back
+@@ -629,6 +643,8 @@ struct exl3_dense {
+     uint8_t *                  vtcm;
+     HVX_Vector *               xrep;              // x' of the HVX path's threads, see exl3_xrep_alloc
+     uint32_t                   k, n, tiles_k, n_cg, per_cg, n_rows;
++    uint32_t                   n_split;           // the HVX path's slices of a (row, column group), htp_exl3_dense_split
++    atomic_uint                done[HTP_EXL3_DENSE_MAX_UNITS];  // slices of each (row, column group) done
+     size_t                     sb;                // bytes of one group's scales
+     size_t                     scales_offs;       // of group 0's
+     size_t                     x_bytes, y_bytes;  // a row of act; one group of a row of dst
+@@ -651,8 +667,12 @@ static inline dma_addr_t exl3_dense_scales(const struct exl3_dense * op, uint32_
+ }
+ 
+ // ---- one or two rows: (row, column group) units on HVX ----
++// Unit u is slice u % n_split of (row, column group) u / n_split: per_cg / n_split blocks of the group. A matrix of a
++// few groups (a shared expert's gate or up has one) is so cut into as many units as there are threads. Each slice
++// leaves its int32 sums in part, and the last of a group's slices to finish adds them up and writes the group: the
++// sums are exact, so the result is the same as from one thread taking the whole group.
+ 
+-struct exl3_dsrc {  // a thread's stream: the group's scales, the row, the group's blocks, for unit after unit
++struct exl3_dsrc {  // a thread's stream: the group's scales, the row, the slice's blocks, for unit after unit
+     const struct exl3_dense * op;
+     dma_queue *               q;
+     uint8_t *                 ring;
+@@ -666,14 +686,14 @@ static void exl3_dsrc_push(struct exl3_dsrc * s) {
+     const struct exl3_dense * op   = s->op;
+     const uint32_t            item = s->pushed % s->per;
+     const uint32_t            u    = s->first + s->pushed / s->per * s->step;
+-    const uint32_t            r    = u / op->n_cg, cg = u % op->n_cg;
++    const uint32_t            p    = u / op->n_split, r = p / op->n_cg, cg = p % op->n_cg;
+     const dma_addr_t          to   = EXL3_PTR(s->ring + (size_t) (s->pushed % HTP_EXL3_RING) * op->at.block);
+     if (item == 0) {
+         exl3_dma(s->q, to, exl3_dense_scales(op, cg), op->sb);
+     } else if (item == 1) {
+         exl3_dma(s->q, to, exl3_dense_row(op->act, r), op->x_bytes);
+     } else {
+-        exl3_dma(s->q, to, exl3_dense_block(op, cg, item - 2), op->at.block);
++        exl3_dma(s->q, to, exl3_dense_block(op, cg, u % op->n_split * (s->per - 2) + item - 2), op->at.block);
+     }
+     s->pushed++;
+ }
+@@ -691,18 +711,20 @@ static const uint8_t * exl3_dsrc_next(void * stream) {
+ }
+ 
+ static void exl3_dense_token_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+-    const struct exl3_dense * op      = (const struct exl3_dense *) data;
+-    struct exl3_scratch *     s       = exl3_scratch_of(op->vtcm, op->at.scratch, ith);
+-    const uint32_t            n_units = op->n_rows * op->n_cg;
++    struct exl3_dense *   op      = (struct exl3_dense *) data;
++    struct exl3_scratch * s       = exl3_scratch_of(op->vtcm, op->at.scratch, ith);
++    const uint32_t        n_split = op->n_split, n_b = op->per_cg / n_split;
++    const uint32_t        n_units = op->n_rows * op->n_cg * n_split;
+     if (ith >= n_units) {
+         return;
+     }
+     HVX_Vector * xrep = exl3_xrep_of(op->xrep, s, op->k, ith);
++    HVX_Vector * part = (HVX_Vector *) (op->vtcm + op->at.part);
+     exl3_had_init(&s->had);
+     s->x_of = 0;
+ 
+     struct exl3_dsrc src = { op, th->dma_q, op->vtcm + op->at.ring + (size_t) ith * HTP_EXL3_RING * op->at.block, ith, nth,
+-                             2 + op->per_cg, 0, 0, 0 };
++                             2 + n_b, 0, 0, 0 };
+     const uint32_t mine = (n_units - ith + nth - 1) / nth;
+     src.total = mine * src.per;
+     for (int i = 0; i < HTP_EXL3_RING - 1; ++i) {
+@@ -710,7 +732,7 @@ static void exl3_dense_token_thread(const htp_thread_t * th, unsigned int nth, u
+     }
+ 
+     for (uint32_t m = 0; m < mine; ++m) {
+-        const uint32_t u = ith + m * nth, r = u / op->n_cg, cg = u % op->n_cg;
++        const uint32_t u = ith + m * nth, p = u / n_split, sl = u % n_split, r = p / op->n_cg, cg = p % op->n_cg;
+         htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_COMP, cg);
+         const uint8_t * sc = exl3_dsrc_next(&src);
+         const uint8_t * xr = exl3_dsrc_next(&src);
+@@ -722,7 +744,28 @@ static void exl3_dense_token_thread(const htp_thread_t * th, unsigned int nth, u
+             s->x_of = r + 1;
+         }
+         exl3_scales(sc + (size_t) op->k * 2, 512, EXL3_HAD_SCALE * EXL3_K_INV, s->svh);
+-        exl3_decode_group(s, xrep, &op->kern, op->k, op->per_cg, exl3_dsrc_next, &src, s->svh, s->y[0]);
++        exl3_decode_acc(s, xrep, &op->kern, op->k, sl * n_b, n_b, exl3_dsrc_next, &src);
++        if (n_split > 1) {
++            // every slice of the group made the same x' of the same row, so the same xq; the last one in sums them
++            const int n_acc = 16 * s->xq.rows;
++            for (int i = 0; i < n_acc; ++i) {
++                part[(size_t) u * 32 + i] = s->acc[i];
++            }
++            if (atomic_fetch_add_explicit(&op->done[p], 1, memory_order_acq_rel) != n_split - 1) {
++                htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_COMP, cg);
++                continue;
++            }
++            for (uint32_t j = 0; j < n_split; ++j) {
++                const HVX_Vector * o = part + ((size_t) p * n_split + j) * 32;
++                if (j == sl) {
++                    continue;
++                }
++                for (int i = 0; i < n_acc; ++i) {
++                    s->acc[i] = Q6_Vw_vadd_VwVw(s->acc[i], o[i]);
++                }
++            }
++        }
++        exl3_finish_group(s, s->svh, s->y[0]);
+         // the group written for the unit before has left y[1]: the items of this one were read after it
+         exl3_write_groups(op->dst->type, s->y[0], 1, s->y[1]);
+         exl3_dma(th->dma_q, exl3_dense_row(op->dst, r) + (dma_addr_t) cg * op->y_bytes, EXL3_PTR(s->y[1]), op->y_bytes);
+@@ -923,7 +966,11 @@ int exl3_matmul(struct htp_ops_context * octx) {
+     if (kparams->n_hmx) {
+         exl3_dense_hmx(&op, nth);
+     } else {
+-        const uint32_t n    = hex_smin(nth, op.n_rows * op.n_cg);
++        op.n_split = htp_exl3_dense_split(op.n_rows * op.n_cg, op.per_cg, nth);
++        for (uint32_t i = 0; i < HTP_EXL3_DENSE_MAX_UNITS; ++i) {
++            atomic_init(&op.done[i], 0);
++        }
++        const uint32_t n    = hex_smin(nth, op.n_rows * op.n_cg * op.n_split);
+         const size_t   mark = octx->ddr_spad_used;
+         op.xrep = exl3_xrep_alloc(octx, op.k, n);
+         work_queue_run(octx->ctx->hvx_queue, exl3_dense_token_thread, &op, n);
+diff --git a/ggml/src/ggml-hexagon/htp/exl3-ops.h b/ggml/src/ggml-hexagon/htp/exl3-ops.h
+index d1add39ee..5e5af0d1e 100644
+--- a/ggml/src/ggml-hexagon/htp/exl3-ops.h
++++ b/ggml/src/ggml-hexagon/htp/exl3-ops.h
+@@ -17,6 +17,7 @@
+ #define HTP_EXL3_ID_MAX_ROUND  4     // groups a round can have: HTP_EXL3_ID_ROUND_BYTES / (EXL3_MIN_K * 512 * 2)
+ #define HTP_EXL3_DENSE_TOKENS  2     // rows up to which a dense weight is decoded per row on HVX; more go through HMX
+ #define HTP_EXL3_DENSE_MAX_CG  4     // column groups decoded together for HMX
++#define HTP_EXL3_DENSE_MAX_UNITS 32  // units of the HVX path when its column groups are cut into slices of blocks
+ 
+ static inline int htp_exl3_rate_k2(uint32_t type) {
+     return exl3_type_rate_k2((int) type);
+@@ -92,6 +93,7 @@ static inline struct htp_exl3_vtcm htp_exl3_vtcm_layout(uint32_t k, uint32_t n,
+ 
+ // ---- MUL_MAT ----
+ // Rows up to HTP_EXL3_DENSE_TOKENS: HVX threads take (row, column group) units, the weights stream through a ring.
++// With fewer units than threads a unit is a slice of a column group's blocks, and the slices' sums meet in part.
+ // More rows: n_cg_round column groups at a time are decoded into HMX tiles, then every 32 rows are multiplied.
+ struct htp_exl3_dense_vtcm {
+     size_t   block;       // bytes of one block of weights: 8 rows of 32 tiles
+@@ -99,6 +101,7 @@ struct htp_exl3_dense_vtcm {
+     uint32_t n_cg_round;  // column groups decoded together (0: it doesn't fit)
+     size_t   scratch;     // [threads]
+     size_t   ring;        // [threads][HTP_EXL3_RING] blocks, the token path
++    size_t   part;        // [HTP_EXL3_DENSE_MAX_UNITS][32] vectors, a slice's int32 sums, the token path
+     // the HMX path
+     size_t   weight;      // n_cg_round column groups in HMX tiles
+     size_t   act;         // 32 rows in HMX tiles
+@@ -125,6 +128,7 @@ static inline struct htp_exl3_dense_vtcm htp_exl3_dense_layout(uint32_t k, uint3
+         v.hmx_scales = htp_exl3_take(&at, 256, 256);
+     } else {
+         v.ring = htp_exl3_take(&at, v.block * HTP_EXL3_RING * n_threads, 128);
++        v.part = htp_exl3_take(&at, (size_t) HTP_EXL3_DENSE_MAX_UNITS * 32 * 128, 128);
+     }
+     v.scratch = htp_exl3_take(&at, (size_t) HTP_EXL3_SCRATCH_VECS * 128 * n_threads, 128);
+     v.size    = (at + 127) & ~(size_t) 127;
+@@ -143,4 +147,29 @@ static inline uint32_t htp_exl3_dense_cg_round(uint32_t k, uint32_t n, int rate_
+     return 0;
+ }
+ 
++// Slices the HVX path cuts each of its n_pairs (row, column group) units into, so that a matrix of few column groups
++// keeps every thread at work: the most even load, in blocks a thread, a unit's own work (its row's x', the group's
++// scales, the output) counted as half a block. A slice count divides the group's blocks; 1 = whole groups
++static inline uint32_t htp_exl3_dense_split(uint32_t n_pairs, uint32_t per_cg, uint32_t n_threads) {
++    uint32_t best = 1;
++    size_t   best_cost;
++    if (n_threads < 2 || n_pairs >= HTP_EXL3_DENSE_MAX_UNITS) {
++        return 1;
++    }
++    best_cost = (size_t) ((n_pairs + n_threads - 1) / n_threads) * (2 * per_cg + 1);
++    for (uint32_t s = 2; s <= n_threads && s <= per_cg; ++s) {
++        const uint32_t units = n_pairs * s;
++        size_t         cost;
++        if (per_cg % s || units > HTP_EXL3_DENSE_MAX_UNITS) {
++            continue;
++        }
++        cost = (size_t) ((units + n_threads - 1) / n_threads) * (2 * per_cg / s + 1);
++        if (cost < best_cost) {
++            best      = s;
++            best_cost = cost;
++        }
++    }
++    return best;
++}
++
+ #endif // HTP_EXL3_OPS_H

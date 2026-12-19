@@ -75,10 +75,11 @@ int main(int argc, char ** argv) {
             emu_free(xa); emu_free(ya); emu_free(hc.vtcm_base); ggml_free(ctx);
         }
     }
-    if (what != "experts") for (const char * name : { "blk.0.ffn_down_shexp.weight", "blk.0.ssm_out.weight", "blk.0.attn_qkv_gate.weight", "output.weight" }) {
+    if (what != "experts") for (const char * name : { "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_up_shexp.weight", "blk.0.ffn_down_shexp.weight", "blk.0.ssm_out.weight", "blk.0.attn_qkv_gate.weight", "output.weight" }) {
         ggml_tensor * W = ggml_get_tensor(gc, name); if (!W) { printf("%s: not in the model, skipped\n", name); continue; } const int k = W->ne[0], n = W->ne[1], k2 = htp_exl3_rate_k2(W->type);
-        for (int T : { 1, 2, 3, 33, 100 }) for (int n3 : { 1, 2 }) for (int nth : { 8, 3, 1 }) for (int f16 = 0; f16 < 2; f16++) for (emu_mode = 0; emu_mode < 3; emu_mode++) {
-            if (n3 == 2 && (T != 3 || emu_mode || f16)) continue;               // one run with batch dimensions
+        for (int T : { 1, 2, 3, 33, 100 }) for (int n3 : { 1, 2 }) for (int nth : { 8, 4, 3, 1 }) for (int f16 = 0; f16 < 2; f16++) for (emu_mode = 0; emu_mode < 3; emu_mode++) {
+            if (n3 == 2 && T != 1 && (T != 3 || emu_mode || f16)) continue;     // runs with batch dimensions
+            if (nth == 4 && T > 2) continue;                                    // 4 threads: the one-row split's 4 and 2 slices
             if (nth < 8 && (T == 1 || T == 100) && emu_mode) continue;
             if (T == 100 && n > 4096 && (nth < 8 || emu_mode == 1)) continue;   // the large weights take long enough
             ggml_init_params p = { (size_t) 256 << 20, nullptr, false }; ggml_context * ctx = ggml_init(p);

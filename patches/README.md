@@ -225,3 +225,12 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     and ~268 KB (HMX) of 512 KB, under static asserts.
   - test-backend-ops: rows=0 cases with n_res < kv draw the k-pool picks into the cache-wide mask; masked decode
     at 30,720, 56,320 and 92,160 cells (`-o FLASH_ATTN_EXT -p n_res=2736`, eval and perf).
+- `0013-npu-exl3-dense-split.patch`: a dense EXL3 matrix of one or two rows (the HVX path) was cut only into
+  (row, column group of 512 outputs) units, so a shared expert's gate or up (2048 x 512, one group) ran on one of
+  eight threads (~150 us each, 40 + 40 a token) and ssm_out (4096 x 2048) on four (~316 us, 30 a token). With fewer
+  units than threads, each group's blocks (128 of k) are now cut into slices (`htp_exl3_dense_split`: a divisor of
+  the group's blocks, at most the threads and 32 units, the most even load): 8 for gate/up, 2 for ssm_out and
+  down at one row. Each slice leaves its int32 sums in a 128 KB VTCM area and bumps an atomic count for its group;
+  the last one adds them up and finishes the group, so the output is bit for bit the same (emulator: 350 outputs,
+  0 bytes differ from the kernel before). Estimated ~14 ms a token at one row. attn_qkv_gate (24 groups) and the
+  output head already keep all threads busy; the HMX path (3+ rows) and the experts are unchanged.
