@@ -19,12 +19,13 @@ grep -q "fa_pop_tile(dma_queue" "$out/rows_helpers.inc"
 # the popper takes whether the tile came from a list since a3efe78
 POP=
 grep -q "fa_pop_tile(dma_queue \* dma_q, bool rows)" "$out/rows_helpers.inc" && POP=-DFA_POP_HAS_ROWS
-for t in run paths; do
+for t in run paths prompt; do
   "$CC" -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter $POP -I"$here" -I"$out" "$here/$t.c" -o "$out/$t"
 done
 rc=0
 "$out/run" || rc=1
 "$out/paths" || rc=1
+"$out/prompt" || rc=1
 if "$out/paths" legacy-seq > "$out/legacy-seq.txt"; then
   echo "FAILED: the pre-a3efe78 sequential prefetch was not caught"; rc=1
 else

@@ -17,7 +17,7 @@
 #define MAXB  ((CELLS + BC - 1) / BC)
 
 int emu_mode = 0;
-unsigned emu_copies = 0, emu_drops = 0, emu_underflow = 0;
+unsigned emu_copies = 0, emu_drops = 0, emu_underflow = 0, emu_dropped = 0;
 emu_pair emu_pairs[EMU_PAIRS];
 int emu_n_pairs = 0;
 
@@ -161,14 +161,14 @@ static void one(int path, bool with_list, const uint32_t * act, uint32_t n, bool
     if (with_list) gen_list();
     memset(kt, 0xA5, sizeof(kt)); memset(vt, 0xA5, sizeof(vt));
     memset(&q, 0, sizeof(q)); q.cap = 256; q.seed = 3 + cases;
-    emu_mode = mode; emu_underflow = 0; bad_here = 0;
+    emu_mode = mode; emu_underflow = 0; emu_dropped = 0; bad_here = 0;
 
     if (path == 0) path_hvx(act, n, mask, 8);
     else if (path == 1) path_hmx_pipe(act, n, mask);
     else path_hmx_seq(act, n, mask, mg);
 
     const bool drained = q.pop == q.push;
-    const bool failed = bad_here || emu_underflow || !drained;
+    const bool failed = bad_here || emu_underflow || emu_dropped || !drained;
     tally[path][with_list][failed]++;
     if (failed) {
         ++bad;

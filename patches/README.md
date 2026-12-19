@@ -185,3 +185,11 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
 - `0007-perplexity-kld-dump.patch`: `LLAMA_KLD_DUMP=<file>` makes llama-perplexity's `--kl-divergence` write
   the per-token KLD (raw f32, chunk by chunk, positions n_ctx/2 to n_ctx - 2), to split a run by position.
   Off unless set.
+- `0008-npu-fa-rows-ring-room.patch`: the row-list attention crashed prompts (`dspqueue_read failed: 0x2e`) from
+  the first ubatch whose lists drop cells. `fa_push_rows_tile` sent a list's runs by DMA whenever they fit, which can
+  fill the DMA ring to its last slot (it holds capacity - 1); the V tile's sentinel or the mask queued next was then
+  dropped and the pops ran past their tile. A prompt's list is in block order: one run while every block is picked,
+  tens to hundreds per key block (Bc 1,280-2,048) once the unpicked blocks leave gaps. Runs now go by DMA only when
+  they leave 64 slots free (`FA_ROWS_RING_RESERVE`), else the rows are copied in place.
+  - test-backend-ops: `test_flash_attn_ext_rows` with lists built as qwen4exp's (`grouped=1`), a 1,024-token
+    ubatch (q [256, 8, 16, 128], lists [18432, 128]) at kv 3072 and 30720; a perf case at 30720.

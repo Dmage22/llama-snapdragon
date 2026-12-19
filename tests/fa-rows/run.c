@@ -15,6 +15,7 @@ int emu_mode = 0;
 unsigned emu_copies = 0;
 unsigned emu_drops = 0;
 unsigned emu_underflow = 0;
+unsigned emu_dropped = 0;
 emu_pair emu_pairs[EMU_PAIRS];
 int emu_n_pairs = 0;
 
@@ -90,7 +91,7 @@ static void one(int kind, uint32_t rows, size_t row_real, size_t row_padded, uin
 
     dma_queue q = { 0 };
     q.cap = cap; q.seed = 11 + cases;
-    emu_mode = mode; emu_copies = 0; emu_drops = 0; emu_underflow = 0;
+    emu_mode = mode; emu_copies = 0; emu_drops = 0; emu_underflow = 0; emu_dropped = 0;
     static uint8_t scratch[16];
     for (unsigned i = 0; i < pre; ++i) dma_queue_push(&q, dma_make_data(scratch, scratch), 0, 0, 0, 0);  // descriptors already in flight
     uint8_t * tl = &tile[0][0];
@@ -102,7 +103,12 @@ static void one(int kind, uint32_t rows, size_t row_real, size_t row_padded, uin
     void * const got = POP_TILE(&q, true);  // the popper the kernels use
     const bool empty = q.pop == q.push;
     // with room for the runs they go by DMA (one transfer each), otherwise by plain copies: none
+#ifdef FA_ROWS_RING_RESERVE
+    // and room to spare for what the kernels queue before their next pop
+    const bool by_dma = (size_t) runs + 1 + FA_ROWS_RING_RESERVE <= cap - 1 - pre;
+#else
     const bool by_dma = (size_t) runs + 2 <= cap - pre;
+#endif
     const unsigned want_copies = by_dma ? runs : 0;
     // the list's lines are dropped before the scan; rows loaded in place have theirs dropped too
     const unsigned list_lines = (unsigned) ((rows * sizeof(int32_t) + 63) / 64);
@@ -120,7 +126,7 @@ static void one(int kind, uint32_t rows, size_t row_real, size_t row_padded, uin
         }
     }
 
-    int ok = got == (void *) tl && empty && emu_underflow == 0 && pushed == pre + (by_dma ? runs + 1 : 1) && emu_copies == want_copies &&
+    int ok = got == (void *) tl && empty && emu_underflow == 0 && emu_dropped == 0 && pushed == pre + (by_dma ? runs + 1 : 1) && emu_copies == want_copies &&
              emu_drops == want_drops && memcmp(want, tile, sizeof(want)) == 0;
     if (!ok) {
         ++bad;

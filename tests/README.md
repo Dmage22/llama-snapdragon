@@ -77,7 +77,10 @@ sh ../llama-snapdragon/tests/run.sh . build/bin
   sequential; with a list and without) through the same helpers: every pop must hand back its block's tile and
   rows, and the queue must drain without being popped dry. The source before a3efe78 fails all 456 cases that
   pop a tile without a list; the sequential prefetch replayed as it was then fails the 180 list cases that
-  prefetch, which `build.sh` requires.
+  prefetch, which `build.sh` requires. `prompt.c` replays a prompt ubatch through HMX's pipelined loop at the
+  phone's sizes (Bc 768-2,048, lists of 18,432 built like qwen4exp's grouped ones, caches of 2,048-30,720 cells),
+  on a ring that holds capacity - 1 and drops a push into a full ring, as the real one does: every pop its tile,
+  nothing dropped. The source before patch 0008 fails 27 of its 960 cases.
 - `idx4-q4/build.sh` (patch 0006): the NPU's q4_0 row quantizers (`hvx_quantize_row_q4_0_f32` / `_f16`, cut out
   of `htp/hvx-quant.h` at build time) with the intrinsics they use emulated, against ggml's `quantize_row_q4_0_ref`:
   2,000 rows (1, 3, 4, 7 and 8 blocks; f32 and f16; small, large, all-negative and all-zero blocks) must match

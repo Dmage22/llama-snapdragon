@@ -25,6 +25,7 @@ extern int emu_mode;       // 0: at the pop, 1: at the push, 2: either
 extern unsigned emu_copies;    // transfers the emulated engine carried out
 extern unsigned emu_drops;     // cache lines the kernel dropped before loading
 extern unsigned emu_underflow; // pops of an empty queue
+extern unsigned emu_dropped;   // pushes into a full ring, which the ring drops
 
 // ---- the caches: (real, shadow) pairs; the kernels are given the shadow's address ----
 #define EMU_PAIRS 4
@@ -87,7 +88,9 @@ static inline uint32_t dma_queue_capacity(dma_queue * q) { return (uint32_t) q->
 static inline uint32_t dma_queue_depth(dma_queue * q) { return q->push - q->pop; }
 
 static inline bool dma_queue_push(dma_queue * q, dma_data d, size_t ds, size_t ss, size_t row, size_t n) {
-    if (q->push - q->pop >= q->cap) { printf("DMA queue full: the kernel queued more than the ring takes\n"); abort(); }
+    // the ring keeps one slot free (full when push + 1 == pop), so it holds cap - 1; dma_ring_push_* returns false
+    // into a full ring and the kernels do not check, so the descriptor is lost
+    if (q->push - q->pop >= q->cap - 1) { emu_dropped++; return false; }
     unsigned i = q->push++;
     q->r[i & (EMU_CAP - 1)] = (emu_desc) { d, ds, ss, row, n, 0 };
     if (emu_mode == 1 || (emu_mode == 2 && emu_rand(&q->seed) % 2)) {

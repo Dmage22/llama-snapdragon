@@ -1,0 +1,136 @@
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index 4d6c29c5c..38f29f7e1 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -1596,9 +1596,16 @@ static inline void fa_hvx_qk_sfm_group(
+ // does for the contiguous path's single descriptor.
+ // One descriptor per run replaces one per block, so the ring's depth is checked first: when the
+ // runs would not fit, the rows are copied in place instead (the issue thread waits, the result is
+-// the same) and only the sentinel is queued. A full ring would otherwise copy synchronously and,
+-// at its last slot, drop the transfer.
++// the same) and only the sentinel is queued. A push into a full ring is dropped (the ring keeps one
++// slot free, so it holds capacity - 1), so the runs must also leave room for what the kernels queue
++// before their next pop: the other tensor's tile (its sentinel at least) and the block's mask, one
++// descriptor or one per head of the group (fa_push_mask_dma_gqa). FA_ROWS_RING_RESERVE covers that;
++// without it a list whose runs filled the ring to its last slot lost the V sentinel or the mask, and
++// the pops ran past their tile (prompt ubatches once the selection drops cells: Bc up to 2048,
++// tens to hundreds of runs a block).
+ // The list is read with scalar loads, so its cache lines are dropped first (see fa_rows_list).
++#define FA_ROWS_RING_RESERVE 64u
++
+ static inline void fa_push_rows_tile(dma_queue * dma_q, const struct htp_tensor * t, uint8_t * tile,
+                                      size_t row_padded, size_t row_real, uint32_t ik2,
+                                      const int32_t * list, uint32_t rows) {
+@@ -1609,7 +1616,8 @@ static inline void fa_push_rows_tile(dma_queue * dma_q, const struct htp_tensor
+     for (uint32_t i = 0; i < rows; ++i) {
+         runs += list[i] >= 0 && (i == 0 || list[i - 1] < 0 || list[i - 1] != list[i] - 1);
+     }
+-    const bool direct = (size_t) runs + 2 > (size_t) dma_queue_capacity(dma_q) - dma_queue_depth(dma_q);
++    const uint32_t free_slots = dma_queue_capacity(dma_q) - 1u - dma_queue_depth(dma_q);
++    const bool     direct     = (size_t) runs + 1u + FA_ROWS_RING_RESERVE > (size_t) free_slots;
+ 
+     uint32_t i = 0;
+     while (i < rows) {
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 197844754..631631662 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -481,9 +481,14 @@ struct test_flash_attn_ext_rows : public test_case {
+     const uint32_t  seed;   // the lists drawn: same-shape cases back to back differ only in it
+     const int64_t   mh;     // mask heads: 1 = one mask for all heads, nh = a mask per head (HMX: the sequential loop)
+     const bool      rows;   // false: the same attention without a list, over the whole cache (the kernels' other side)
++    // true: lists as qwen4exp's prompt builds them (ggml_compute_forward_top_k_rows_grouped): each of the nb rows picks
++    // its top 512 pool blocks (a shared score plus its own noise), the list is the union in block order, then each
++    // row's kpool - 1 tail cells, then -1; each row sees its own picks and tail. Once kv outgrows the picks, the blocks
++    // nobody picked leave gaps: a key block of the prompt (Bc up to 2048) holds tens to hundreds of runs
++    const bool      grouped;
+ 
+     std::string vars() override {
+-        return VARS_TO_STR13(hsk, hsv, nh, nkvh, kv, nb, ns, n_res, kpool, type_KV, seed, mh, rows);
++        return VARS_TO_STR14(hsk, hsv, nh, nkvh, kv, nb, ns, n_res, kpool, type_KV, seed, mh, rows, grouped);
+     }
+ 
+     double max_nmse_err() override {
+@@ -496,9 +501,9 @@ struct test_flash_attn_ext_rows : public test_case {
+     }
+ 
+     test_flash_attn_ext_rows(int64_t hsk, int64_t hsv, int64_t nh, int64_t nkvh, int64_t kv, int64_t nb, int64_t ns, int64_t n_res, int64_t kpool,
+-                             ggml_type type_KV = GGML_TYPE_F16, uint32_t seed = 0, int64_t mh = 1, bool rows = true)
++                             ggml_type type_KV = GGML_TYPE_F16, uint32_t seed = 0, int64_t mh = 1, bool rows = true, bool grouped = false)
+         : hsk(hsk), hsv(hsv), nh(nh), nkvh(nkvh), kv(kv), nb(nb), ns(ns), n_res(n_res), kpool(kpool), type_KV(type_KV), seed(seed),
+-          mh(mh), rows(rows) {}
++          mh(mh), rows(rows), grouped(grouped) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, ns);
+@@ -550,7 +555,47 @@ struct test_flash_attn_ext_rows : public test_case {
+         const int64_t n_picks  = (n_res * 3 / 4) / kpool;  // three quarters of the list are picks
+         const int64_t n_tail   = std::min(kpool - 1, n_res - n_picks * kpool);
+ 
+-        for (int64_t s = 0; s < ns; ++s) {
++        for (int64_t s = 0; s < ns && grouped; ++s) {
++            const int64_t n_pool = kv / kpool;
++            const int64_t top    = std::min<int64_t>(n_pool, 512);
++            std::vector<float>    base(n_pool), score(n_pool);
++            std::vector<int64_t>  order(n_pool);
++            std::vector<uint32_t> rows_of(n_pool, 0);  // bit q: row q picked the block
++            for (int64_t b = 0; b < n_pool; ++b) {
++                base[b] = float(next() % 1000000) / 1e6f;
++            }
++            for (int64_t q = 0; q < nb; ++q) {
++                for (int64_t b = 0; b < n_pool; ++b) {
++                    score[b] = base[b] + 0.3f * float(next() % 1000000) / 1e6f;
++                    order[b] = b;
++                }
++                std::partial_sort(order.begin(), order.begin() + top, order.end(),
++                                  [&](int64_t a, int64_t b) { return score[a] > score[b]; });
++                for (int64_t i = 0; i < top; ++i) {
++                    rows_of[order[i]] |= 1u << q;
++                }
++            }
++            int64_t e = 0;
++            for (int64_t b = 0; b < n_pool; ++b) {
++                for (int64_t c = 0; c < kpool && rows_of[b]; ++c, ++e) {
++                    rows[s * n_res + e] = int32_t(b * kpool + c);
++                    for (int64_t q = 0; q < nb; ++q) {
++                        if ((rows_of[b] >> q) & 1) {
++                            mask[(s * nb + q) * n_res + e] = ggml_fp32_to_fp16(0.0f);
++                        }
++                    }
++                }
++            }
++            for (int64_t q = 0; q < nb; ++q) {
++                for (int64_t c = 0; c < kpool - 1; ++c, ++e) {
++                    rows[s * n_res + e] = int32_t(kv - nb + q - c);
++                    mask[(s * nb + q) * n_res + e] = ggml_fp32_to_fp16(0.0f);
++                }
++            }
++            GGML_ASSERT(e <= n_res);
++        }
++
++        for (int64_t s = 0; s < ns && !grouped; ++s) {
+             if (!this->rows) {
+                 for (int64_t i = 0; i < kv; ++i) {
+                     rows[s * n_col + i] = int32_t(i);
+@@ -1694,6 +1739,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 4096, 1, 1, 2304, 4, type_KV));      // decode
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 1024, 1, 2, 512, 4, type_KV));       // two one-token lists
+         test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 8192, 8, 2, 2 * 2304, 4, type_KV));  // prompt: 8 rows a list
++        // a 1,024-token prompt ubatch as qwen4exp lists it (q [256, 8, 16, 128], lists [18432, 128]): the cache just past
++        // the 2,051-cell budget (the first ubatch whose lists have gaps; the ring once overflowed there) and at 30K
++        for (int64_t kv : { 3072, 30720 }) {
++            test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, kv, 8, 128, 8 * 2304, 4, type_KV, 0, 1, true, true));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 3072, 8, 4, 8 * 2304, 4, type_KV, 1, 1, true, true));
+         test_cases.emplace_back(new test_flash_attn_ext_rows(128, 128, 8, 2, 2048, 3, 3, 768, 4, type_KV));        // other sizes, a short group
+     }
+     // the same shape back to back with different lists: buffers of one size are likely handed out again at the same
+@@ -2309,6 +2360,8 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     // flash attention over K/V row lists, the phone's shapes: one decode token over an 80K cache, a prompt list of 8 tokens
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 1, 1, 2304, 4, GGML_TYPE_Q8_0));
+     test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));
++    // a prompt ubatch at 30K as the phone runs it: 128 groups of 8 over qwen4exp's lists
++    test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 30720, 8, 128, 8 * 2304, 4, GGML_TYPE_Q8_0, 0, 1, true, true));
+ 
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
