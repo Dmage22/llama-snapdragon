@@ -234,3 +234,17 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   the last one adds them up and finishes the group, so the output is bit for bit the same (emulator: 350 outputs,
   0 bytes differ from the kernel before). Estimated ~14 ms a token at one row. attn_qkv_gate (24 groups) and the
   output head already keep all threads busy; the HMX path (3+ rows) and the experts are unchanged.
+- `0014-npu-moe-predict.patch`: measures the prefetch design's predictor P2 on the phone, log only (`LLAMA_MOE_PREDICT=1`,
+  default off: off is the graph and cache of before). In a one-token ubatch each MoE layer N also runs layer N+1's ffn
+  hyper-connection mixer on its own post-attention residual, then router N+1 and a top 16 (on the PC: recall@8 74.4 %,
+  miss-recall@8 63.7 %). The nodes go in ahead of layer N's lookup, so they join the split that ends with router N: no
+  split is added. Every op has the type and shape of one the real layer N+1 runs (the fused `hc_pre` when it is on), so
+  all stay on the NPU. The top 16 is a graph output; `llama_moe_cache::register_predict` hands it over, the next
+  `build_lookup` ties it to the selected experts that `copy(N)` reads, and `copy(N)` reads both in its one synchronize.
+  `copy(N+1)` counts it against layer N+1's picks and the misses of its `plan`: recall@8/12/16 and miss-recall, printed
+  with the cache's stats at exit (`moe predict: ... tokens, recall@8/12/16 .../.../... %, miss-recall ...`;
+  `LLAMA_MOE_PREDICT_LOG=1` adds a line a layer). No reads, no slot changes: the text is the same on and off. Estimated
+  ~100-150 us of NPU a layer, 4-6 ms a token, which the phone's op profile is to measure. The counts are in
+  `src/llama-moe-predict.h` (header only).
+  - Host test `tests/moe/predict_test.cpp`. PC: greedy text identical on and off, 5,411 -> 5,957 decode nodes (+14 a
+    layer, prompts unchanged), and the 1,131 predictions of 29 tokens equal the measurement's CPU P2 (kind 2) exactly.

@@ -35,6 +35,12 @@ if [ -f "$here/moe/place_test.cpp" ]; then
   "$out/place_test" || fails=$((fails + 1))
 fi
 
+if [ -f "$here/moe/predict_test.cpp" ]; then
+  echo "== MoE cache: the counts of the next-layer predictions (patch 0014)"
+  "$CXX" -std=c++17 -O1 ${SANITIZE:-} -I"$L/src" "$here/moe/predict_test.cpp" -o "$out/predict_test"
+  "$out/predict_test" || fails=$((fails + 1))
+fi
+
 if [ -n "$BIN" ]; then
   echo "== llama-server: snapshots and checkpoints on storage"
   BIN=$(cd "$BIN" && pwd)
