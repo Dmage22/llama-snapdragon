@@ -1,0 +1,604 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 535369e09..d8aaf77f0 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -119,6 +119,8 @@ struct tallocr_chunk {
+ struct ggml_dyn_tallocr {
+     size_t alignment;
+     size_t max_chunk_size;
++    // per chunk, the size of the allocated chunk that a plan fills before it uses the next one, 0 for max_chunk_size
++    size_t chunk_limit[GGML_VBUFFER_MAX_CHUNKS];
+     struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
+     int n_chunks;
+ 
+@@ -166,7 +168,9 @@ static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t mi
+     // 1. a single tensor exceeds the maximum, and cannot fit any other way
+     // 2. we are running out of chunks
+     // backends will either manage to allocate the larger size, or report an error.
+-    chunk->free_blocks[0].size = MAX(min_size, alloc->max_chunk_size);
++    // the limit of a chunk that is allocated already is its size, so that a plan fits the buffer if it can (see ggml_gallocr_reserve_n_impl)
++    const size_t limit = alloc->chunk_limit[alloc->n_chunks];
++    chunk->free_blocks[0].size = MAX(min_size, limit > 0 ? limit : alloc->max_chunk_size);
+     if (alloc->n_chunks == GGML_VBUFFER_MAX_CHUNKS - 1) {
+         chunk->free_blocks[0].size = SIZE_MAX/2;
+     }
+@@ -372,6 +376,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t m
+     *alloc = (struct ggml_dyn_tallocr) {
+         /*.alignment      = */ alignment,
+         /*.max_chunk_size = */ MIN(max_buffer_size, SIZE_MAX/2), // clamp to avoid overflows
++        /*.chunk_limit    = */ {0},
+         /*.chunks         = */ {NULL},
+         /*.n_chunks       = */ 0,
+ #ifdef GGML_ALLOCATOR_DEBUG
+@@ -494,6 +499,21 @@ struct node_alloc {
+     struct tensor_alloc src[GGML_MAX_SRC];
+ };
+ 
++// the plan of a graph that the buffers hold, kept for the graphs of the same shape with tensors that are not larger
++// (the graphs of an LLM at fewer KV cells or tokens than the reserve's): the plan of each of them alone can split its
++// tensors between the chunks otherwise and need a chunk to grow, this one always fits
++#define GGML_GALLOCR_MAX_PLANS 8
++
++struct ggml_gallocr_plan {
++    uint64_t sig; // ops and names of the nodes and leafs and of their sources, 0 if the slot is free
++    uint64_t used;
++    int n_nodes;
++    int n_leafs;
++    struct node_alloc * node_allocs; // [n_nodes]
++    struct leaf_alloc * leaf_allocs; // [n_leafs]
++    size_t * chunk_plan;             // [n_buffers][GGML_VBUFFER_MAX_CHUNKS]
++};
++
+ // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
+ struct ggml_gallocr_buf_pool {
+     int n_users; // the allocators that use the buffers
+@@ -518,6 +538,9 @@ struct ggml_gallocr {
+ 
+     struct leaf_alloc * leaf_allocs; // [n_leafs]
+     int n_leafs;
++
++    struct ggml_gallocr_plan plans[GGML_GALLOCR_MAX_PLANS];
++    uint64_t n_plan_uses;
+ };
+ 
+ static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
+@@ -582,6 +605,11 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
+         if (galloc->buf_tallocs[i] == NULL) {
+             size_t alignment = ggml_backend_buft_get_alignment(bufts[i]);
+             size_t max_size = ggml_backend_buft_get_max_size(bufts[i]);
++            // test only: chunks of at most this many MiB, as a device with a buffer size limit (Hexagon: 512) splits them
++            const char * env = getenv("GGML_ALLOC_MAX_CHUNK_MIB");
++            if (env != NULL && atoi(env) > 0) {
++                max_size = MIN(max_size, (size_t) atoi(env)*1024*1024);
++            }
+             galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size);
+         }
+     }
+@@ -645,11 +673,173 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
+     free(galloc->buf_tallocs);
+     free(galloc->node_allocs);
+     free(galloc->leaf_allocs);
++    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
++        free(galloc->plans[p].node_allocs);
++        free(galloc->plans[p].leaf_allocs);
++        free(galloc->plans[p].chunk_plan);
++    }
+     free(galloc);
+ }
+ 
+ typedef struct ggml_gallocr * ggml_gallocr_t;
+ 
++static uint64_t ggml_gallocr_sig_add(uint64_t h, const void * data, size_t size) {
++    const uint8_t * p = (const uint8_t *) data;
++    for (size_t i = 0; i < size; i++) {
++        h = (h ^ p[i]) * 1099511628211ull;
++    }
++    return h;
++}
++
++static uint64_t ggml_gallocr_sig_tensor(uint64_t h, const struct ggml_tensor * t) {
++    if (t == NULL) {
++        return ggml_gallocr_sig_add(h, "-", 1);
++    }
++    h = ggml_gallocr_sig_add(h, &t->op, sizeof(t->op));
++    return ggml_gallocr_sig_add(h, t->name, strnlen(t->name, GGML_MAX_NAME) + 1);
++}
++
++// the shape of a graph without the sizes: its nodes and leafs in order, and the sources of each node
++static uint64_t ggml_gallocr_graph_sig(const struct ggml_cgraph * graph) {
++    uint64_t h = 14695981039346656037ull;
++    h = ggml_gallocr_sig_add(h, &graph->n_nodes, sizeof(graph->n_nodes));
++    h = ggml_gallocr_sig_add(h, &graph->n_leafs, sizeof(graph->n_leafs));
++    for (int i = 0; i < graph->n_nodes; i++) {
++        const struct ggml_tensor * node = graph->nodes[i];
++        h = ggml_gallocr_sig_tensor(h, node);
++        for (int j = 0; j < GGML_MAX_SRC; j++) {
++            h = ggml_gallocr_sig_tensor(h, node->src[j]);
++        }
++    }
++    for (int i = 0; i < graph->n_leafs; i++) {
++        h = ggml_gallocr_sig_tensor(h, graph->leafs[i]);
++    }
++    return h | 1;
++}
++
++// every tensor in the same buffer as in b, with at least as much room
++static bool ggml_gallocr_tensor_alloc_covers(const struct tensor_alloc * a, const struct tensor_alloc * b) {
++    return a->buffer_id == b->buffer_id && (a->buffer_id < 0 || a->size_max >= b->size_max);
++}
++
++static bool ggml_gallocr_plan_covers(const struct ggml_gallocr_plan * plan, const struct ggml_gallocr * galloc, bool plan_first) {
++    if (plan->n_nodes != galloc->n_nodes || plan->n_leafs != galloc->n_leafs) {
++        return false;
++    }
++    for (int i = 0; i < plan->n_nodes; i++) {
++        const struct node_alloc * a = plan_first ? &plan->node_allocs[i] : &galloc->node_allocs[i];
++        const struct node_alloc * b = plan_first ? &galloc->node_allocs[i] : &plan->node_allocs[i];
++        if (!ggml_gallocr_tensor_alloc_covers(&a->dst, &b->dst)) {
++            return false;
++        }
++        for (int j = 0; j < GGML_MAX_SRC; j++) {
++            if (!ggml_gallocr_tensor_alloc_covers(&a->src[j], &b->src[j])) {
++                return false;
++            }
++        }
++    }
++    for (int i = 0; i < plan->n_leafs; i++) {
++        const struct leaf_alloc * a = plan_first ? &plan->leaf_allocs[i] : &galloc->leaf_allocs[i];
++        const struct leaf_alloc * b = plan_first ? &galloc->leaf_allocs[i] : &plan->leaf_allocs[i];
++        if (!ggml_gallocr_tensor_alloc_covers(&a->leaf, &b->leaf)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// keep the current plan, unless one kept for the same shape covers it already
++static void ggml_gallocr_plan_keep(struct ggml_gallocr * galloc, uint64_t sig) {
++    struct ggml_gallocr_plan * plan = NULL;
++    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
++        if (galloc->plans[p].sig == sig) {
++            plan = &galloc->plans[p];
++            break;
++        }
++    }
++    if (plan != NULL && ggml_gallocr_plan_covers(plan, galloc, true)) {
++        plan->used = ++galloc->n_plan_uses;
++        return;
++    }
++    // another plan of this shape that does not cover this one is replaced only by one that covers it
++    if (plan != NULL && !ggml_gallocr_plan_covers(plan, galloc, false)) {
++        return;
++    }
++    if (plan == NULL) {
++        plan = &galloc->plans[0];
++        for (int p = 1; p < GGML_GALLOCR_MAX_PLANS; p++) {
++            if (galloc->plans[p].used < plan->used) {
++                plan = &galloc->plans[p];
++            }
++        }
++    }
++    if (plan->n_nodes != galloc->n_nodes) {
++        free(plan->node_allocs);
++        plan->node_allocs = malloc(galloc->n_nodes * sizeof(struct node_alloc));
++    }
++    if (plan->n_leafs != galloc->n_leafs) {
++        free(plan->leaf_allocs);
++        plan->leaf_allocs = malloc(galloc->n_leafs * sizeof(struct leaf_alloc));
++    }
++    if (plan->chunk_plan == NULL) {
++        plan->chunk_plan = malloc(galloc->n_buffers * GGML_VBUFFER_MAX_CHUNKS * sizeof(size_t));
++    }
++    GGML_ASSERT((plan->node_allocs != NULL || galloc->n_nodes == 0) && (plan->leaf_allocs != NULL || galloc->n_leafs == 0) && plan->chunk_plan != NULL);
++    plan->sig     = sig;
++    plan->used    = ++galloc->n_plan_uses;
++    plan->n_nodes = galloc->n_nodes;
++    plan->n_leafs = galloc->n_leafs;
++    memcpy(plan->node_allocs, galloc->node_allocs, galloc->n_nodes * sizeof(struct node_alloc));
++    memcpy(plan->leaf_allocs, galloc->leaf_allocs, galloc->n_leafs * sizeof(struct leaf_alloc));
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++            plan->chunk_plan[i*GGML_VBUFFER_MAX_CHUNKS + c] = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
++        }
++    }
++}
++
++// a kept plan of the same shape that covers the current one and fits the buffers as they are, NULL if none
++static struct ggml_gallocr_plan * ggml_gallocr_plan_find(struct ggml_gallocr * galloc, uint64_t sig) {
++    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
++        struct ggml_gallocr_plan * plan = &galloc->plans[p];
++        if (plan->sig != sig || !ggml_gallocr_plan_covers(plan, galloc, true)) {
++            continue;
++        }
++        bool fits = true;
++        for (int i = 0; i < galloc->n_buffers && fits; i++) {
++            for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && fits; c++) {
++                const size_t size = plan->chunk_plan[i*GGML_VBUFFER_MAX_CHUNKS + c];
++                fits = size == 0 || (galloc->buffers[i] != NULL && size <= ggml_vbuffer_chunk_size(galloc->buffers[i], c));
++            }
++        }
++        if (fits) {
++            return plan;
++        }
++    }
++    return NULL;
++}
++
++static void ggml_gallocr_plan_use(struct ggml_gallocr * galloc, struct ggml_gallocr_plan * plan) {
++    plan->used = ++galloc->n_plan_uses;
++    memcpy(galloc->node_allocs, plan->node_allocs, plan->n_nodes * sizeof(struct node_alloc));
++    memcpy(galloc->leaf_allocs, plan->leaf_allocs, plan->n_leafs * sizeof(struct leaf_alloc));
++    // the chunks' plans as the plan's (see ggml_gallocr_get_chunk_plan)
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[i];
++        ggml_dyn_tallocr_reset(alloc);
++        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++            const size_t size = plan->chunk_plan[i*GGML_VBUFFER_MAX_CHUNKS + c];
++            if (size == 0) {
++                break;
++            }
++            struct tallocr_chunk * chunk = calloc(1, sizeof(struct tallocr_chunk));
++            GGML_ASSERT(chunk != NULL);
++            chunk->max_size = size;
++            alloc->chunks[alloc->n_chunks++] = chunk;
++        }
++    }
++}
++
+ static struct hash_node * ggml_gallocr_hash_get(ggml_gallocr_t galloc, struct ggml_tensor * t) {
+     size_t i = ggml_hash_find_or_insert(&galloc->hash_set, t);
+     return &galloc->hash_values[i];
+@@ -909,6 +1099,17 @@ static bool ggml_gallocr_reserve_n_impl(
+     // reset allocators
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
++        memset(galloc->buf_tallocs[i]->chunk_limit, 0, sizeof(galloc->buf_tallocs[i]->chunk_limit));
++    }
++
++    // the plans of two graphs that differ a little can split the tensors between the chunks differently, a smaller graph can
++    // need a larger first chunk: the plan fills the chunks of the buffer as they are, only the last one can grow
++    // (a reallocation moves every chunk, and the MoE cache keeps experts in what the small graphs leave of them)
++    for (int i = 0; i < galloc->n_buffers && !no_alloc; i++) {
++        struct vbuffer * buf = galloc->buffers[i];
++        for (int c = 0; buf != NULL && c + 1 < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c + 1] != NULL; c++) {
++            galloc->buf_tallocs[i]->chunk_limit[c] = ggml_vbuffer_chunk_size(buf, c);
++        }
+     }
+ 
+     // allocate in hash table
+@@ -968,6 +1169,24 @@ static bool ggml_gallocr_reserve_n_impl(
+         }
+     }
+ 
++    // a plan that does not fit the buffers as they are: the kept plan of a larger graph of the same shape does
++    if (!no_alloc) {
++        bool fits = true;
++        for (int i = 0; i < galloc->n_buffers && fits; i++) {
++            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && fits; c++) {
++                fits = galloc->buffers[i] != NULL && ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) <= ggml_vbuffer_chunk_size(galloc->buffers[i], c);
++            }
++        }
++        const uint64_t sig = ggml_gallocr_graph_sig(graph);
++        struct ggml_gallocr_plan * plan = fits ? NULL : ggml_gallocr_plan_find(galloc, sig);
++        if (plan != NULL) {
++            GGML_LOG_DEBUG("%s: a graph of %d nodes uses the plan of a larger graph of its shape\n", __func__, graph->n_nodes);
++            ggml_gallocr_plan_use(galloc, plan);
++        } else {
++            ggml_gallocr_plan_keep(galloc, sig);
++        }
++    }
++
+     // reallocate buffers if needed
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         // if the buffer type is used multiple times, we reuse the same buffer
+@@ -994,20 +1213,27 @@ static bool ggml_gallocr_reserve_n_impl(
+             // only measuring, keep the buffer of the other allocators
+             realloc = false;
+         }
+-        if (realloc) {
+-#ifndef NDEBUG
+-            {
+-                size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
+-                if (cur_size > 0) {
+-                    GGML_LOG_DEBUG("%s: reallocating %s buffer from size %.02f MiB to %.02f MiB\n",
+-                        __func__, ggml_backend_buft_name(galloc->bufts[i]), cur_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
+-                }
++        if (realloc && galloc->buffers[i] != NULL && !no_alloc) {
++            // the chunks of the buffer and of the plan that does not fit them, in MiB
++            char cur[256] = "0";
++            char req[256] = "0";
++            for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && galloc->buffers[i]->chunks[c]; c++) {
++                const size_t n = c ? strlen(cur) : 0;
++                snprintf(cur + n, sizeof(cur) - n, "%s%.2f", c ? "+" : "", ggml_vbuffer_chunk_size(galloc->buffers[i], c) / 1024.0 / 1024.0);
+             }
+-#endif
+-            // a shared buffer keeps the size of every chunk, the other allocators may need it
++            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
++                const size_t n = c ? strlen(req) : 0;
++                snprintf(req + n, sizeof(req) - n, "%s%.2f", c ? "+" : "", ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) / 1024.0 / 1024.0);
++            }
++            GGML_LOG_INFO("%s: reallocating the %s buffer of %s MiB for a graph of %d nodes that needs %s MiB\n",
++                __func__, ggml_backend_buft_name(galloc->bufts[i]), cur, graph->n_nodes, req);
++        }
++        if (realloc) {
++            // the new buffer keeps the size of every chunk: the other allocators of a shared buffer may need it, and the
++            // graphs that fit the old one fit the new one, so that they don't reallocate it again (with the old plans)
+             // free the old buffer first, so that growing it does not need room for both
+             size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+-            if (shared && galloc->buffers[i] != NULL) {
++            if (galloc->buffers[i] != NULL) {
+                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                 }
+@@ -1017,7 +1243,7 @@ static bool ggml_gallocr_reserve_n_impl(
+             // the tensors allocated in the old buffer are no longer valid
+             galloc->pool->gen++;
+             if (!no_alloc) {
+-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], prev_sizes, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                 if (galloc->buffers[i] == NULL) {
+                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                     return false;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d551d0ff0..3f9368035 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1189,22 +1189,9 @@ void llama_context::sched_reserve() {
+     }
+ 
+     // the MoE cache uses what the graphs of small ubatches leave of the compute buffer
+-    if (moe_cache && moe_cache->spare_backend() != nullptr && memory && !model.no_alloc() && !cparams.training && model.hdmd.rot.empty() && !sched_child) {
+-        const uint32_t n_small = (uint32_t) moe_cache->spare_n_tokens()/n_seqs*n_seqs;
+-        // a model may build the ubatches of one sequence differently (qwen4exp: K/V row lists only up to 8 tokens a
+-        // sequence), so with several sequences the lent memory also leaves the plan of the one-sequence graph
+-        std::vector<size_t> plan_min;
+-        bool ok = n_small > 0 && n_small < n_tokens;
+-        if (ok && n_seqs > 1) {
+-            ok = graph_reserve(n_small, 1, std::min(n_small, cparams.n_outputs_max), mctx.get()) != nullptr;
+-            for (int c = 0; ok && ggml_backend_sched_get_chunk(sched.get(), moe_cache->spare_backend(), c); ++c) {
+-                plan_min.push_back(ggml_backend_sched_get_chunk_plan(sched.get(), moe_cache->spare_backend(), c));
+-            }
+-        }
+-        if (ok && graph_reserve(n_small, n_seqs, std::min(n_small, cparams.n_outputs_max), mctx.get())) {
+-            moe_cache->spare_on(sched.get(), plan_min);
+-        }
+-    }
++    moe_cache_spare_plan_min.clear();
++    moe_cache_spare_lost = false;
++    moe_cache_spare_on(mctx.get(), n_tokens);
+ 
+     const int64_t t_end_us = ggml_time_us();
+ 
+@@ -1212,6 +1199,31 @@ void llama_context::sched_reserve() {
+             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+ }
+ 
++void llama_context::moe_cache_spare_on(const llama_memory_context_i * mctx, uint32_t n_tokens) {
++    if (!moe_cache || moe_cache->spare_backend() == nullptr || !memory || model.no_alloc() || cparams.training || !model.hdmd.rot.empty() || sched_child) {
++        return;
++    }
++    const uint32_t n_seqs  = cparams.n_seq_max;
++    const uint32_t n_small = (uint32_t) moe_cache->spare_n_tokens()/n_seqs*n_seqs;
++    // a model may build the ubatches of one sequence differently (qwen4exp: K/V row lists only up to 8 tokens a
++    // sequence), so with several sequences the lent memory also leaves the plan of the one-sequence graph
++    // and the plans of the small graphs that did not fit what the lent memory left (see process_ubatch)
++    std::vector<size_t> plan_min = moe_cache_spare_plan_min;
++    bool ok = n_small > 0 && n_small < n_tokens;
++    if (ok && n_seqs > 1) {
++        ok = graph_reserve(n_small, 1, std::min(n_small, cparams.n_outputs_max), mctx) != nullptr;
++        for (int c = 0; ok && ggml_backend_sched_get_chunk(sched.get(), moe_cache->spare_backend(), c); ++c) {
++            if ((size_t) c == plan_min.size()) {
++                plan_min.push_back(0);
++            }
++            plan_min[c] = std::max(plan_min[c], ggml_backend_sched_get_chunk_plan(sched.get(), moe_cache->spare_backend(), c));
++        }
++    }
++    if (ok && graph_reserve(n_small, n_seqs, std::min(n_small, cparams.n_outputs_max), mctx)) {
++        moe_cache->spare_on(sched.get(), plan_min);
++    }
++}
++
+ void llama_context::synchronize() {
+     if (!sched) {
+         return;
+@@ -2137,6 +2149,18 @@ bool llama_context::set_adapter_cvec(
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    // a graph took the spare slots of the MoE cache: the next ubatch that can use them puts them back, after the device is
++    // done with the graphs before it and before its memory context is applied (the reserve graphs use the full memory)
++    if (moe_cache_spare_lost && ubatch.n_tokens <= moe_cache->spare_n_tokens()) {
++        moe_cache_spare_lost = false;
++        synchronize();
++        LLAMA_LOG_INFO("%s: the MoE cache uses the compute buffer again\n", __func__);
++        llama_memory_context_ptr mctx_full = memory->init_full();
++        if (mctx_full) {
++            moe_cache_spare_on(mctx_full.get(), std::min(cparams.n_ctx, cparams.n_ubatch));
++        }
++    }
++
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -2193,6 +2217,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             // a graph that needs more of the compute buffer than the MoE cache left for it, or a compute buffer that was reallocated
+             if (moe_cache && !moe_cache->spare_check(sched.get(), ubatch.n_tokens)) {
+                 LLAMA_LOG_WARN("%s: the MoE cache no longer uses the compute buffer: a graph of %u tokens needs it\n", __func__, ubatch.n_tokens);
++                // the spare slots, when they come back, leave the plan of this graph if it is a small one
++                if (ubatch.n_tokens <= moe_cache->spare_n_tokens()) {
++                    for (int c = 0; ggml_backend_sched_get_chunk(sched.get(), moe_cache->spare_backend(), c); ++c) {
++                        if ((size_t) c == moe_cache_spare_plan_min.size()) {
++                            moe_cache_spare_plan_min.push_back(0);
++                        }
++                        moe_cache_spare_plan_min[c] = std::max(moe_cache_spare_plan_min[c], ggml_backend_sched_get_chunk_plan(sched.get(), moe_cache->spare_backend(), c));
++                    }
++                }
++                moe_cache_spare_lost = true;
+                 moe_cache->spare_off();
+                 if (ubatch.n_tokens <= moe_cache->spare_n_tokens()) {
+                     continue; // it reads the slots that are gone
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6d96a3436..a4134dc37 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -329,6 +329,9 @@ private:
+     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
+ 
++    // the MoE cache keeps experts in what the small ubatch graphs leave of the compute buffer, after the reserve of the large ones
++    void moe_cache_spare_on(const llama_memory_context_i * mctx, uint32_t n_tokens);
++
+     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
+     llama_context * sched_shared_parent() const;
+ 
+@@ -368,6 +371,10 @@ private:
+ 
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
++    // a graph took the spare slots of the MoE cache (see process_ubatch), the next small ubatch puts them back
++    bool moe_cache_spare_lost = false;
++    // per chunk of the spare backend's buffer, the largest plan of a small ubatch graph that the spare slots did not leave
++    std::vector<size_t> moe_cache_spare_plan_min;
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+diff --git a/tests/test-alloc.cpp b/tests/test-alloc.cpp
+index 8a1d4945f..03365b1ae 100644
+--- a/tests/test-alloc.cpp
++++ b/tests/test-alloc.cpp
+@@ -671,7 +671,125 @@ static void test_reallocation() {
+         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+         GGML_ASSERT(result);
+         check_all_allocated(graph);
+-        GGML_ASSERT(backend.context->allocated_total() == 40);
++        // the plan fills chunk 0 (24) and grows chunk 1 (16 -> 20): no chunk shrinks
++        GGML_ASSERT(backend.context->allocated_total() == 44);
++    }
++}
++
++// t1 = repeat(x, s1), t2 = repeat(t1[0], 8 bytes), t3 = repeat(t2[0], 12 bytes), out = t2[0] + t3[0] + x: t1 is free
++// when t3 is allocated, which fits its place if s1 >= 12 (x stays, so the hole does not grow)
++static ggml_tensor * build_hole_graph(ggml_context * ctx, ggml_cgraph * graph, size_t s1) {
++    static float shape_data[16];
++    auto shape = [&](size_t size) {
++        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, size/4);
++        t->data = shape_data; // only its shape is used, the allocator skips it
++        return t;
++    };
++    ggml_tensor * x  = make_input_with_size(ctx, 4);
++    ggml_tensor * t1 = ggml_repeat(ctx, x, shape(s1));
++    ggml_tensor * t2 = ggml_repeat(ctx, ggml_view_1d(ctx, t1, 1, 0), shape(8));
++    ggml_tensor * t3 = ggml_repeat(ctx, ggml_view_1d(ctx, t2, 1, 0), shape(12));
++    ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, ggml_view_1d(ctx, t2, 1, 0), ggml_view_1d(ctx, t3, 1, 0)), x);
++    assign_names(ctx);
++    ggml_set_output(out);
++    ggml_build_forward_expand(graph, out);
++    return out;
++}
++
++// A graph with smaller tensors than one planned before can need more room alone (its t3 does not fit the hole that its
++// smaller t1 leaves): it takes the earlier graph's plan instead of reallocating, also after another graph was planned.
++static void test_reallocation_keeps_plan() {
++    dummy_backend    backend = dummy_backend_init(1024, /*align*/ 4);
++    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
++    {
++        auto [ctx, graph, ctx_ptr] = make_context();
++        build_hole_graph(ctx, graph, 12);
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
++        check_all_allocated(graph);
++    }
++    const std::vector<ggml_backend_buffer_t> buffers = backend.context->buffers;
++    const size_t size = backend.context->allocated_total();
++    {
++        auto [ctx, graph, ctx_ptr] = make_context();
++        ggml_tensor * x = make_input_with_size(ctx, 8);
++        ggml_tensor * y = ggml_add(ctx, x, x);
++        assign_names(ctx, "y");
++        ggml_set_output(y);
++        ggml_build_forward_expand(graph, y);
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
++        GGML_ASSERT(backend.context->buffers == buffers);
++    }
++    {
++        // alone it needs more room than the first graph
++        auto [ctx, graph, ctx_ptr] = make_context();
++        build_hole_graph(ctx, graph, 8);
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
++        check_all_allocated(graph);
++        GGML_ASSERT(backend.context->buffers == buffers);
++        GGML_ASSERT(backend.context->allocated_total() == size);
++    }
++    {
++        // a new allocator plans it alone
++        dummy_backend    backend2 = dummy_backend_init(1024, /*align*/ 4);
++        auto [ctx, graph, ctx_ptr] = make_context();
++        build_hole_graph(ctx, graph, 8);
++        ggml_gallocr_ptr galloc2 = ggml_gallocr_ptr(ggml_gallocr_new(&backend2.buffer_type));
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc2.get(), graph));
++        GGML_ASSERT(backend2.context->allocated_total() > size);
++    }
++}
++
++// A graph with a smaller total, which alone would put its tensors in a larger first chunk, fits the chunks of the
++// buffer as they are: no reallocation. A graph that needs more grows the last chunk and keeps the others.
++static void test_reallocation_fits_chunks() {
++    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
++    ggml_gallocr_ptr galloc;
++    {
++        auto [ctx, graph, ctx_ptr] = make_context();
++        ggml_tensor * x[5];
++        x[0] = make_input_with_size(ctx, 16);
++        x[1] = make_input_with_size(ctx, 28);
++        x[2] = ggml_view_1d(ctx, x[0], 1, 0);
++        x[3] = ggml_view_1d(ctx, x[1], 1, 0);
++        x[4] = ggml_add(ctx, x[2], x[3]);
++        assign_names(ctx);
++
++        galloc = allocate_graph(graph, x[4], &backend.buffer_type);
++        check_all_allocated(graph);
++        GGML_ASSERT(backend.context->allocated_total() == 16 + 28);
++    }
++    const std::vector<ggml_backend_buffer_t> buffers = backend.context->buffers;
++    {
++        auto [ctx, graph, ctx_ptr] = make_context();
++        ggml_tensor * x[3];
++        x[0] = make_input_with_size(ctx, 12);
++        x[1] = make_input_with_size(ctx, 12);
++        x[2] = ggml_add(ctx, x[0], x[1]);
++        assign_names(ctx);
++        ggml_set_output(x[2]);
++        ggml_build_forward_expand(graph, x[2]);
++
++        // alone: 24 + 12
++        bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
++        GGML_ASSERT(result);
++        check_all_allocated(graph);
++        GGML_ASSERT(backend.context->buffers == buffers);
++    }
++    {
++        auto [ctx, graph, ctx_ptr] = make_context();
++        ggml_tensor * x[3];
++        x[0] = make_input_with_size(ctx, 8);
++        x[1] = make_input_with_size(ctx, 32);
++        x[2] = ggml_add(ctx, ggml_view_1d(ctx, x[0], 1, 0), ggml_view_1d(ctx, x[1], 1, 0));
++        assign_names(ctx);
++        ggml_set_output(x[2]);
++        ggml_build_forward_expand(graph, x[2]);
++
++        bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
++        GGML_ASSERT(result);
++        check_all_allocated(graph);
++        // chunk 0 keeps its 16
++        GGML_ASSERT(backend.context->allocated_total() == 16 + 32);
+     }
+ }
+ 
+@@ -1449,6 +1567,8 @@ int main() {
+     run("test_multiple_buffer_types", test_multiple_buffer_types);
+     run("test_buffer_size_zero", test_buffer_size_zero);
+     run("test_reallocation", test_reallocation);
++    run("test_reallocation_fits_chunks", test_reallocation_fits_chunks);
++    run("test_reallocation_keeps_plan", test_reallocation_keeps_plan);
+     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+     run("test_sched_grow_graph_size", test_sched_grow_graph_size);

@@ -321,3 +321,33 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
   widened in place to F32 (`sort_unpack_f16_to_f32_inplace`, the generic path's own helper, which already handled
   these rows correctly) in the values area, which the layout sizes in floats whatever the type; the path also checks
   that the widened row's whole vectors fit before the indices. Host test `top-k-small`: the gate takes F16 rows.
+- `0019-moe-spare-no-realloc.patch`: at -ub 1536 / 2048 with -c 92160 the HTP compute buffer was reallocated in the
+  middle of a long prompt (~30K cells) and shrank (706.27 -> 309.06 MiB, 1120.60 -> 411.89), and the spare group
+  (expert slots in the compute buffer's idle tail) was off for the rest of the run (decode hit rate 80.2 % vs 82.8 %).
+  - Cause (reproduced on the PC with 512 MiB chunks, `GGML_ALLOC_MAX_CHUNK_MIB=512`): the reserve's prompt graph at
+    n_kv = n_ctx has the QSA indexer's TOP_K_MASK output `indexer_sel` [n_kv, n_ubatch] F16 (270 MiB at 1536, 360 at
+    2048, 180 at 1024) as its largest tensor; it does not fit what is left of chunk 0 and gets a chunk of its own, so
+    chunk 0 holds only the rest. At runtime the mask is [n_kv now, n_ubatch]: it fits beside the rest in one chunk that
+    grows with n_kv, and once it passes the reserve's chunk 0 gallocr freed the whole buffer and allocated the new plan
+    alone (one chunk). CPU, -ub 2048: the ubatch at 30720 (n_kv 32768, the mask at 364..492 MiB of one chunk) turned the
+    488+424+360 MiB buffer into one of 492, then 506, then 464+144. -ub 1024 is one chunk (it can only grow). The
+    phone's HTP buffer holds only the NPU's tensors, so its chunk 0 is smaller and the crossing comes earlier.
+  - ggml-alloc: (1) a plan fills the buffer's chunks as allocated (every chunk but the last limited to its size), only
+    the last can grow; (2) a reallocation keeps every chunk at least its size (as the shared path did); (3) the
+    allocator keeps the plan of the largest graph of each shape (ops and names of nodes, leafs and sources; up to 8
+    shapes; a plan is replaced only by one that covers it: same buffers, every tensor at least as large), and a fresh
+    plan that would grow a buffer takes a kept plan of its shape that covers it and fits. In practice the kept plan is
+    the reserve's at n_ctx, which covers every prompt ubatch of n_ubatch tokens or fewer at any n_kv. (1) alone still
+    reallocated once at ~65K at -ub 1536 (369.6+310.5 MiB needed against 406.1+270.0). The reallocation logs its
+    chunks at INFO (`reallocating the HTP0 buffer of a+b MiB for a graph of N nodes that needs c+d MiB`).
+  - llama-context: if a graph still turns the spare group off (`no longer uses the compute buffer`), the next ubatch of
+    up to spare_n_tokens tokens puts it back (`the MoE cache uses the compute buffer again`, then spare_on's lines):
+    synchronize, the n_small reserve(s) on a full memory context, spare_on on the current buffer (prefetch drained, slots
+    emptied as at startup), with the plans of the small graphs that did not fit as minimums.
+  - Sizes: the reserve is unchanged (the first plan is on an empty buffer), so the HTP compute buffer stays at its
+    reserve-time size for the whole run: 706.27 MiB at 1536, 1120.60 at 2048 (the phone's numbers; the CPU's 512 MiB
+    plans are 676.07, 1271.99 and 451.74 at 1024), instead of shrinking to 309 / 412 and dropping the spare group.
+  - Host tests (`tests/test-alloc.cpp`, upstream's): test_reallocation expects 44 (chunk 0 kept), new
+    test_reallocation_fits_chunks and test_reallocation_keeps_plan (a mutation that disables the kept plan fails it);
+    41 pass. PC (CPU, 512 MiB chunks, -c 92160, server flags as the phone's, 8 tokens greedy): -ub 2048 40K before 4
+    reallocations, after none, same text; -ub 1536 80K after none (the chunk limits alone: one, at ~65K), same text. Phone: `test/realloc/phone/realloc-check.sh`.
