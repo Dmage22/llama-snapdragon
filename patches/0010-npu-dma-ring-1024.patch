@@ -39,7 +39,7 @@ index 2f5de99c6..672635864 100644
      }
  
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 631631662..e8e646780 100644
+index d0df77cd4..cb5e2c732 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -1444,6 +1444,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
@@ -60,7 +60,7 @@ index 631631662..e8e646780 100644
      }
      // the same shape back to back with different lists: buffers of one size are likely handed out again at the same
      // addresses, so a backend that reads a list through stale cache lines gets the previous case's list
-@@ -2343,6 +2347,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2353,6 +2357,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
          test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
      }
@@ -71,7 +71,7 @@ index 631631662..e8e646780 100644
  
      // Aligned strided views use the fast kernels; unaligned views use the fallback.
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
-@@ -2359,6 +2367,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2369,6 +2377,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
      // flash attention over K/V row lists, the phone's shapes: one decode token over an 80K cache, a prompt list of 8 tokens
      test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 1, 1, 2304, 4, GGML_TYPE_Q8_0));

@@ -1,6 +1,6 @@
 # Patches (branch `streaming`)
 
-Applied in order to llama.cpp `5079a972` by the build workflow; the result is published as the
+Applied in order to llama.cpp `50283ac0` by the build workflow; the result is published as the
 `streaming-build` pre-release, whose tag is moved to the commit each run builds (the `latest` release
 stays plain upstream). The earlier `streaming` pre-release had the branch's name, and its tag never
 moved from the branch's first commit: `git checkout streaming` took the tag. Tests: `tests/`.
@@ -64,6 +64,9 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     takes the one that needs the least of it (`src/llama-moe-cache-place.h`): 176 gives 259 slots for
     162.5 MiB there. The log (`-lv 4` in the server) says how
     much of the compute buffer the small batches use.
+    Upstream's warmup of the cache at start (#35301, `LLAMA_MOE_CACHE_WARMUP`) is skipped with the large
+    batches: the spare group's plan at the end of the same reserve and the first prompt both empty what it
+    would read (~690 MiB of whole layers on the phone).
 
 - `0002-server-storage-snapshots.patch`: llama-server for a device short of RAM. With
   `LLAMA_SERVER_SNAPSHOT_DIR=<dir>`, the context checkpoints go to storage and the conversations are

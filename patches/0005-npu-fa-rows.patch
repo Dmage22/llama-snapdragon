@@ -524,7 +524,7 @@ index c57b66232..4d9e0c320 100644
  
  // Indexed-bias table dtype as seen by the kernels
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 0487b8713..3055e740b 100644
+index 058a76cf6..2b642f2fe 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1173,9 +1173,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
@@ -542,7 +542,7 @@ index 0487b8713..3055e740b 100644
          return sel;
      }
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 4a68d0155..197844754 100644
+index 8dac3f343..8662c439b 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -462,6 +462,147 @@ struct test_flash_attn_ext : public test_case {
@@ -732,7 +732,7 @@ index 4a68d0155..197844754 100644
      // KV-head counts that do not divide the device count
      for (int hs : { 128, 256, 512, }) {
          for (int nh : { 1, 2, 6, }) {
-@@ -2133,6 +2306,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2143,6 +2316,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
  void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
  

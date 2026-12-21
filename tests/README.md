@@ -49,7 +49,7 @@ applied in order:
 
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 5079a972341cd8a0efc6af42e3ee5ea604d1c8a7
+git checkout 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb
 git apply ../llama-snapdragon/patches/0001-npu-moe-cache-and-random-mmap.patch
 git apply ../llama-snapdragon/patches/0002-server-storage-snapshots.patch
 ```

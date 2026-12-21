@@ -1,8 +1,8 @@
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119..4a17f6a85 100644
+index cfb4b299e..a5b014741 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2893,7 +2893,26 @@ size_t common_prompt_checkpoint::size() const {
+@@ -2895,7 +2895,26 @@ size_t common_prompt_checkpoint::size() const {
  }
  
  bool common_prompt_checkpoint::empty() const {
@@ -30,7 +30,7 @@ index 7fd7cb119..4a17f6a85 100644
  }
  
  void common_prompt_checkpoint::clear() {
-@@ -2905,6 +2924,7 @@ void common_prompt_checkpoint::clear() {
+@@ -2907,6 +2926,7 @@ void common_prompt_checkpoint::clear() {
      data_tgt.clear();
      data_dft.clear();
      data_spec.clear();
@@ -38,7 +38,7 @@ index 7fd7cb119..4a17f6a85 100644
  }
  
  void common_prompt_checkpoint::update_pos(
-@@ -2961,7 +2981,15 @@ bool common_prompt_checkpoint::load_tgt(
+@@ -2963,7 +2983,15 @@ bool common_prompt_checkpoint::load_tgt(
      }
  
      if (data_tgt.empty()) {
@@ -55,7 +55,7 @@ index 7fd7cb119..4a17f6a85 100644
      }
  
      const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
-@@ -2986,6 +3014,7 @@ bool common_prompt_checkpoint::load_dft(
+@@ -2988,6 +3016,7 @@ bool common_prompt_checkpoint::load_dft(
  
  void common_prompt_checkpoint::clear_tgt() {
      data_tgt.clear();
@@ -64,7 +64,7 @@ index 7fd7cb119..4a17f6a85 100644
  
  void common_prompt_checkpoint::clear_dft() {
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f95..f42f6a328 100644
+index dc1710e03..fe3dd786c 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -12,6 +12,7 @@
@@ -75,7 +75,7 @@ index 57c1e6f95..f42f6a328 100644
  #include <string>
  #include <string_view>
  #include <vector>
-@@ -1406,6 +1407,14 @@ struct common_prompt_checkpoint {
+@@ -1408,6 +1409,14 @@ struct common_prompt_checkpoint {
      // (e.g. eagle3's deferred-boundary g_embd row)
      std::vector<uint8_t> data_spec;
  
@@ -91,7 +91,7 @@ index 57c1e6f95..f42f6a328 100644
  
      bool empty() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..f808ddcd7 100644
+index dffebc953..a94b232ac 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -35,6 +35,11 @@

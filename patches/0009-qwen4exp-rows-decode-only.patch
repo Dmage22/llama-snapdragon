@@ -1,8 +1,8 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2255fa1d6..82058cf8e 100644
+index ff22aeacb..cd0730332 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -901,9 +901,20 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
+@@ -921,9 +921,20 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
      const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
      // without allocations, the reserve gives the sizes that the buffers would have
      std::vector<size_t> sizes(backend_ptrs.size(), 0);
@@ -26,7 +26,7 @@ index 2255fa1d6..82058cf8e 100644
      }
      for (ggml_backend_t backend : backends) {
          const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
-@@ -1180,8 +1191,18 @@ void llama_context::sched_reserve() {
+@@ -1223,8 +1234,18 @@ void llama_context::sched_reserve() {
      // the MoE cache uses what the graphs of small ubatches leave of the compute buffer
      if (moe_cache && moe_cache->spare_backend() != nullptr && memory && !model.no_alloc() && !cparams.training && model.hdmd.rot.empty() && !sched_child) {
          const uint32_t n_small = (uint32_t) moe_cache->spare_n_tokens()/n_seqs*n_seqs;
@@ -48,10 +48,10 @@ index 2255fa1d6..82058cf8e 100644
      }
  
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index d50c457d1..d0f13fd20 100644
+index 8a4ca47e8..52cfd1b47 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -2449,7 +2449,7 @@ struct llama_moe_cache::impl {
+@@ -2452,7 +2452,7 @@ struct llama_moe_cache::impl {
      }
  
      // after the plan of the largest small graph: lend what it leaves of the compute buffer
@@ -60,7 +60,7 @@ index d50c457d1..d0f13fd20 100644
          spare_off();
          ggml_backend_t backend = spare_backend();
          if (backend == nullptr) {
-@@ -2487,7 +2487,7 @@ struct llama_moe_cache::impl {
+@@ -2490,7 +2490,7 @@ struct llama_moe_cache::impl {
              r.base = (uint8_t *) ggml_backend_buffer_get_base(chunk);
              r.size = ggml_backend_buffer_get_size(chunk);
              // a quarter more than the plan, for graphs of other shapes (see spare_check)
@@ -69,7 +69,7 @@ index d50c457d1..d0f13fd20 100644
              r.offs = GGML_PAD(plan + plan/4, alignment);
              if (r.offs < r.size) {
                  r.buf.reset(lend_buffer(chunk));
-@@ -3926,8 +3926,8 @@ int64_t llama_moe_cache::spare_n_tokens() const {
+@@ -4031,8 +4031,8 @@ int64_t llama_moe_cache::spare_n_tokens() const {
      return impl::max_batch;
  }
  
@@ -81,7 +81,7 @@ index d50c457d1..d0f13fd20 100644
  
  void llama_moe_cache::spare_off() {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index a3b803910..939348006 100644
+index 5f3fbd6ea..8ef570f19 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -79,7 +79,8 @@ public:
@@ -95,7 +95,7 @@ index a3b803910..939348006 100644
      void spare_off();
      // a graph that is not of a ubatch used the compute buffer
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3055e740b..90cb498f8 100644
+index 2b642f2fe..dfcad2229 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -882,22 +882,24 @@ public:

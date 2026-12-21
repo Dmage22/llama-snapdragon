@@ -32,7 +32,7 @@ index 4d6c29c5c..38f29f7e1 100644
      uint32_t i = 0;
      while (i < rows) {
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 197844754..631631662 100644
+index 8662c439b..d0df77cd4 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -481,9 +481,14 @@ struct test_flash_attn_ext_rows : public test_case {
@@ -125,7 +125,7 @@ index 197844754..631631662 100644
          test_cases.emplace_back(new test_flash_attn_ext_rows(128, 128, 8, 2, 2048, 3, 3, 768, 4, type_KV));        // other sizes, a short group
      }
      // the same shape back to back with different lists: buffers of one size are likely handed out again at the same
-@@ -2309,6 +2360,8 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2319,6 +2370,8 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      // flash attention over K/V row lists, the phone's shapes: one decode token over an 80K cache, a prompt list of 8 tokens
      test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 1, 1, 2304, 4, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));

@@ -525,7 +525,7 @@ index 87ada076d..4b907d659 100644
  
  #endif // HTP_TOP_K_ROWS_OPS_H
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 83dd3e2f3..a19b8c384 100644
+index 09d5edb4b..f899e3c44 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -1340,6 +1340,59 @@ struct test_top_k_rows : public test_top_k_mask {

@@ -1,8 +1,8 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 82058cf8e..c62d504cb 100644
+index cd0730332..fac2ec04e 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3290,6 +3290,11 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -3347,6 +3347,11 @@ uint32_t llama_context::graph_max_nodes() const {
          res += 32u*model.hparams.n_layer_all;
      }
  
@@ -15,7 +15,7 @@ index 82058cf8e..c62d504cb 100644
      // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
      // models with few tensors per layer (e.g. fused QKV)
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index d0f13fd20..d1613f049 100644
+index 52cfd1b47..ceaafb04e 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -8,6 +8,7 @@
@@ -25,8 +25,8 @@ index d0f13fd20..d1613f049 100644
 +#include "llama-moe-predict.h"
  #include "llama-model.h"
  
- #include "ggml-cpp.h"
-@@ -1641,6 +1642,27 @@ struct llama_moe_cache::impl {
+ #include "ggml.h"
+@@ -1642,6 +1643,27 @@ struct llama_moe_cache::impl {
      std::unordered_map<const ggml_tensor *, std::vector<binding>> bindings;
      std::unordered_map<const ggml_tensor *, lookup_kind> layer_of; // slot map -> layer and graph
  
@@ -54,7 +54,7 @@ index d0f13fd20..d1613f049 100644
      std::vector<int32_t> ids;
      std::vector<moe_cache_lru::fill> fills;
      std::vector<moe_cache_lru::fill> cpu;
-@@ -3478,10 +3500,45 @@ struct llama_moe_cache::impl {
+@@ -3481,10 +3503,45 @@ struct llama_moe_cache::impl {
          GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
          const int64_t n_tokens = ggml_nelements(sel)/n_used;
  
@@ -100,7 +100,7 @@ index d0f13fd20..d1613f049 100644
  
          if (trace != nullptr) {
              write_trace(il, n_used);
-@@ -3505,6 +3562,18 @@ struct llama_moe_cache::impl {
+@@ -3508,6 +3565,18 @@ struct llama_moe_cache::impl {
          if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
              GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
          }
@@ -119,7 +119,7 @@ index d0f13fd20..d1613f049 100644
          if (has_cpu) {
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
-@@ -3889,6 +3958,20 @@ struct llama_moe_cache::impl {
+@@ -3994,6 +4063,20 @@ struct llama_moe_cache::impl {
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
          }
@@ -140,7 +140,7 @@ index d0f13fd20..d1613f049 100644
          for (const device & d : devices) {
              if (d.borrow.ig >= 0) {
                  LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
-@@ -3965,10 +4048,18 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
+@@ -4070,10 +4153,18 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
      ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
  }
  
@@ -159,7 +159,7 @@ index d0f13fd20..d1613f049 100644
      bool needs_cache = false;
      for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
          needs_cache = needs_cache || llama_moe_cache_needs_cache(w);
-@@ -4089,6 +4180,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -4194,6 +4285,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
          return skip();
      }
@@ -171,7 +171,7 @@ index d0f13fd20..d1613f049 100644
      g.cb(slots, "ffn_moe_slots", il);
  
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 939348006..e32043852 100644
+index 8ef570f19..52582e51d 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -94,6 +94,11 @@ public:
@@ -282,10 +282,10 @@ index 000000000..23ace77a5
 +    }
 +};
 diff --git a/src/models/models.h b/src/models/models.h
-index b1468afb2..9f80b99d8 100644
+index c65c2216b..c71c0ef22 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3256,7 +3256,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3274,7 +3274,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                      ggml_tensor * w_up,
                      ggml_tensor * w_inject,
                      ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
@@ -296,7 +296,7 @@ index b1468afb2..9f80b99d8 100644
          ggml_tensor * build_hc_combine(
                      ggml_tensor * residual,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 90cb498f8..3332702f7 100644
+index dfcad2229..c94ab3745 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -2,9 +2,11 @@

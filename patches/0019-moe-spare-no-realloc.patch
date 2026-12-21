@@ -340,10 +340,10 @@ index 535369e09..d8aaf77f0 100644
                      GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                      return false;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d551d0ff0..3f9368035 100644
+index 823f4e3e5..09a839107 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1189,22 +1189,9 @@ void llama_context::sched_reserve() {
+@@ -1232,22 +1232,9 @@ void llama_context::sched_reserve() {
      }
  
      // the MoE cache uses what the graphs of small ubatches leave of the compute buffer
@@ -369,7 +369,7 @@ index d551d0ff0..3f9368035 100644
  
      const int64_t t_end_us = ggml_time_us();
  
-@@ -1212,6 +1199,31 @@ void llama_context::sched_reserve() {
+@@ -1255,6 +1242,31 @@ void llama_context::sched_reserve() {
              __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
  }
  
@@ -401,7 +401,7 @@ index d551d0ff0..3f9368035 100644
  void llama_context::synchronize() {
      if (!sched) {
          return;
-@@ -2137,6 +2149,18 @@ bool llama_context::set_adapter_cvec(
+@@ -2180,6 +2192,18 @@ bool llama_context::set_adapter_cvec(
  }
  
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -420,7 +420,7 @@ index d551d0ff0..3f9368035 100644
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-@@ -2193,6 +2217,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2236,6 +2260,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              // a graph that needs more of the compute buffer than the MoE cache left for it, or a compute buffer that was reallocated
              if (moe_cache && !moe_cache->spare_check(sched.get(), ubatch.n_tokens)) {
                  LLAMA_LOG_WARN("%s: the MoE cache no longer uses the compute buffer: a graph of %u tokens needs it\n", __func__, ubatch.n_tokens);
@@ -438,7 +438,7 @@ index d551d0ff0..3f9368035 100644
                  if (ubatch.n_tokens <= moe_cache->spare_n_tokens()) {
                      continue; // it reads the slots that are gone
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 6d96a3436..a4134dc37 100644
+index 3a6bb23ae..f48a71cfc 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -329,6 +329,9 @@ private:
@@ -451,9 +451,9 @@ index 6d96a3436..a4134dc37 100644
      // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
      llama_context * sched_shared_parent() const;
  
-@@ -368,6 +371,10 @@ private:
- 
+@@ -370,6 +373,10 @@ private:
      llama_memory_ptr memory;
+     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
      llama_moe_cache_ptr moe_cache;
 +    // a graph took the spare slots of the MoE cache (see process_ubatch), the next small ubatch puts them back
 +    bool moe_cache_spare_lost = false;

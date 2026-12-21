@@ -285,7 +285,7 @@ index 4d9e0c320..6846addc6 100644
  #define FA_MAX_ROW_TILES       128
  
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 711d2d914..83dd3e2f3 100644
+index 57f385444..09d5edb4b 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -596,7 +596,7 @@ struct test_flash_attn_ext_rows : public test_case {
@@ -338,7 +338,7 @@ index 711d2d914..83dd3e2f3 100644
  
      // KV-head counts that do not divide the device count
      for (int hs : { 128, 256, 512, }) {
-@@ -2374,6 +2389,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2384,6 +2399,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 81920, 8, 16, 8 * 2304, 4, GGML_TYPE_Q8_0));
      // a prompt ubatch at 30K as the phone runs it: 128 groups of 8 over qwen4exp's lists
      test_cases.emplace_back(new test_flash_attn_ext_rows(256, 256, 16, 2, 30720, 8, 128, 8 * 2304, 4, GGML_TYPE_Q8_0, 0, 1, true, true));

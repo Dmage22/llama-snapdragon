@@ -1,8 +1,8 @@
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 021a6fe7a..e6bc7bbdf 100644
+index 3a653fe38..10ecb70dc 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1849,14 +1849,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1858,14 +1858,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
          // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
          conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
      } else {

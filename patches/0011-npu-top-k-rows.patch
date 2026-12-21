@@ -384,7 +384,7 @@ index 000000000..87ada076d
 +
 +#endif // HTP_TOP_K_ROWS_OPS_H
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index e8e646780..711d2d914 100644
+index cb5e2c732..57f385444 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -1476,6 +1476,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas

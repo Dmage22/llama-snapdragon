@@ -3313,10 +3313,10 @@ index 741da34e4..a8110d86b 100644
          .type_name                = "q2_K",
          .blck_size                = QK_K,
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 530e2556a..3f6e4b974 100644
+index 1ab6ae9aa..c786fe312 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -7826,7 +7826,15 @@ class GGMLQuantizationType(IntEnum):
+@@ -7861,7 +7861,15 @@ class GGMLQuantizationType(IntEnum):
      Q1_0    = 41
      Q2_0    = 42
      F8_E4M3 = 43
@@ -3332,7 +3332,7 @@ index 530e2556a..3f6e4b974 100644
  
  
  class ExpertGatingFuncType(IntEnum):
-@@ -8085,6 +8093,16 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+@@ -8121,6 +8129,16 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
      GGMLQuantizationType.Q1_0:    (128, 2 + 16),
      GGMLQuantizationType.Q2_0:    (64, 2 + 16),
      GGMLQuantizationType.F8_E4M3: (1, 1),
@@ -3350,10 +3350,10 @@ index 530e2556a..3f6e4b974 100644
  }
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 167a13688..44d462a37 100644
+index 21967fd74..16fa1dfde 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2921,6 +2921,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -2933,6 +2933,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
      // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
      //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
      auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
@@ -3366,10 +3366,10 @@ index 167a13688..44d462a37 100644
          if (hdmd) {
              if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 74a1036b3..38f092050 100644
+index ceeb7f200..c2ae5a93b 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3966,6 +3966,16 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
+@@ -3980,6 +3980,16 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
  
      llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
  
@@ -3386,7 +3386,7 @@ index 74a1036b3..38f092050 100644
      return (uint32_t) nelements;
  }
  
-@@ -3990,6 +4000,18 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4004,6 +4014,18 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
          llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
      }
  
@@ -3406,10 +3406,10 @@ index 74a1036b3..38f092050 100644
  }
  
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 650e71d26..f50f1d8fb 100644
+index 68d295db5..3e4e9dc3c 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -849,6 +849,7 @@ struct llama_model {
+@@ -854,6 +854,7 @@ struct llama_model {
      std::vector<uint64_t> engram_multipliers;
  
      struct ggml_tensor * tok_embd   = nullptr;
@@ -3418,10 +3418,10 @@ index 650e71d26..f50f1d8fb 100644
      struct ggml_tensor * pos_embd   = nullptr;
      struct ggml_tensor * tok_norm   = nullptr;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9d974bb2e..d50c457d1 100644
+index 7de293bf6..8a4ca47e8 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -617,6 +617,7 @@ struct moe_cache_reader {
+@@ -618,6 +618,7 @@ struct moe_cache_reader {
          size_t tiled;  // bytes of a tiled slice
          size_t stride; // between the slices in the file
          size_t offs;   // of slice 0 in the file
@@ -3429,7 +3429,7 @@ index 9d974bb2e..d50c457d1 100644
      };
      pretile_t         pretile         = nullptr;
      pretile_version_t pretile_version = nullptr;
-@@ -863,7 +864,7 @@ struct moe_cache_reader {
+@@ -864,7 +865,7 @@ struct moe_cache_reader {
      // r as pre-tiled pieces, one per slice, if the tiles hold its source and the backend takes them for its destination
      bool add_tiled(const stage & st, const range & r) {
  #if defined(__linux__)
@@ -3438,7 +3438,7 @@ index 9d974bb2e..d50c457d1 100644
              return false;
          }
          for (const tile_entry & te : tiles) {
-@@ -878,7 +879,7 @@ struct moe_cache_reader {
+@@ -879,7 +880,7 @@ struct moe_cache_reader {
              const size_t n_read = GGML_PAD(te.tiled, tiles_align);
              for (size_t k = 0; k < r.size / te.raw; ++k) {
                  const size_t e = offs / te.raw + k;
@@ -3447,7 +3447,7 @@ index 9d974bb2e..d50c457d1 100644
                  p.n_tiled = te.tiled;
                  pieces.push_back(p);
              }
-@@ -891,6 +892,54 @@ struct moe_cache_reader {
+@@ -892,6 +893,54 @@ struct moe_cache_reader {
          return false;
      }
  
@@ -3502,7 +3502,7 @@ index 9d974bb2e..d50c457d1 100644
      // opens the tiles of these host experts (with the bank each is uploaded to, and its backend) at path, checked
      // against the model and the backend's tiled layout; writes them first if build and they are missing or stale
      void open_tiles(const std::string & path, bool build, const std::vector<std::tuple<const ggml_tensor *, const ggml_tensor *, ggml_backend_t>> & experts) {
-@@ -1028,9 +1077,9 @@ struct moe_cache_reader {
+@@ -1029,9 +1078,9 @@ struct moe_cache_reader {
          }
          tiles_fd = fd;
          for (const want & wt : wants) {
@@ -3514,7 +3514,7 @@ index 9d974bb2e..d50c457d1 100644
  #else
          GGML_UNUSED(path);
          GGML_UNUSED(build);
-@@ -2130,8 +2179,8 @@ struct llama_moe_cache::impl {
+@@ -2133,8 +2182,8 @@ struct llama_moe_cache::impl {
                      if (use_tiles && !reader) {
                          LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_TILES is not used: no direct I/O reader (see above)\n", __func__);
                      }
@@ -3525,7 +3525,7 @@ index 9d974bb2e..d50c457d1 100644
                          for (const layer & l : layers) {
                              if (l.ig < 0) {
                                  continue;
-@@ -2141,9 +2190,12 @@ struct llama_moe_cache::impl {
+@@ -2144,9 +2193,12 @@ struct llama_moe_cache::impl {
                                  experts.emplace_back(l.experts[ip], g.banks[ip], devices[g.id].backend);
                              }
                          }
@@ -3541,7 +3541,7 @@ index 9d974bb2e..d50c457d1 100644
                      }
                  }
              }
-@@ -2198,7 +2250,7 @@ struct llama_moe_cache::impl {
+@@ -2201,7 +2253,7 @@ struct llama_moe_cache::impl {
              return;
          }
          const char * why = nullptr;
@@ -3550,7 +3550,7 @@ index 9d974bb2e..d50c457d1 100644
              why = "the experts are not read pre-tiled";
          } else if (groups.size() != 1 || groups[0].dev.ok || n_zero > 0) {
              why = "layers of several kinds, or lookups that are not all on the host";
-@@ -2265,7 +2317,7 @@ struct llama_moe_cache::impl {
+@@ -2268,7 +2320,7 @@ struct llama_moe_cache::impl {
          for (int32_t e = 0; e < n_expert; e += run) {
              for (size_t ip = 0; ip < g.banks.size(); ++ip) {
                  const auto & te = *large.tiles[il][ip];
@@ -3560,7 +3560,7 @@ index 9d974bb2e..d50c457d1 100644
              }
          }
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e6bc7bbdf..0487b8713 100644
+index 10ecb70dc..058a76cf6 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -200,6 +200,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {

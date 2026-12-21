@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: llama.cpp branch, tag or commit (the patches in patches/ are made against 5079a972)
-        default: 5079a972341cd8a0efc6af42e3ee5ea604d1c8a7
+        description: llama.cpp branch, tag or commit (the patches in patches/ are made against 50283ac0)
+        default: 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb
       release:
         description: the pre-release to publish to; its tag is moved to the commit built, so it must not be a branch's name
         default: streaming-build
@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       toolchain:
-        description: ghcr.io/snapdragon-toolchain/arm64-android tag (llama.cpp's docs name it), pinned by its digest
+        description: ghcr.io/snapdragon-toolchain/arm64-android tag, pinned by its digest (llama.cpp's ggml/src/ggml-hexagon/toolchain.json names it; its Hexagon build checks the SDK, Tools and NDK in it)
         default: v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
 
 concurrency:
