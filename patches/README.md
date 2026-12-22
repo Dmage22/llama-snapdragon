@@ -354,3 +354,14 @@ moved from the branch's first commit: `git checkout streaming` took the tag. Tes
     test_reallocation_fits_chunks and test_reallocation_keeps_plan (a mutation that disables the kept plan fails it);
     41 pass. PC (CPU, 512 MiB chunks, -c 92160, server flags as the phone's, 8 tokens greedy): -ub 2048 40K before 4
     reallocations, after none, same text; -ub 1536 80K after none (the chunk limits alone: one, at ~65K), same text. Phone: `test/realloc/phone/realloc-check.sh`.
+- `0020-kv-file-sync-prefetch.patch`: upstream's `--kv-offload-dir` (#34174) keeps the QSA layers' K/V in a mapped file; on
+  the phone, writing with it lost time to the file's pages (BuBuDuDu `docs/phone-npu-results/pc/kvoff-analysis.md`:
+  60K, 44-50 ms a token of CPU gather over the first 50 tokens after the prompt, then 8-11; 30K with a 1300 MiB expert
+  cache 10-30 ms steady). Both switches are off by default.
+  - `LLAMA_KV_FILE_SYNC=1`: after a decode of more than 32 tokens (a prompt chunk), synchronize and `msync(MS_SYNC)` the
+    file, so the prompt's dirty pages are on storage before writing starts (no writeback under the expert reads, no
+    store waiting on a page under writeback). Logged at DEBUG per sync, the total at exit.
+  - `LLAMA_KV_FILE_PREFETCH=1`: a CPU custom op on the row list before each decode gather (same CPU split) counts the
+    listed rows' pages that are not in the page cache (`mincore` over the layer's K and V); `=2` also asks for all of
+    them at once (`MADV_WILLNEED` per run of missing pages), so they load in parallel instead of one fault at a time.
+    The counts are logged at exit (`K/V file prefetch: N gathers, P pages a gather, M of them not in memory`).

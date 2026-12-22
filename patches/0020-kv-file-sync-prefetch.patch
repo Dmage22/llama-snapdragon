@@ -1,0 +1,220 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 09a8391..e963352 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -6,6 +6,7 @@
+ #include "llama-impl.h"
+ #include "llama-batch.h"
+ #include "llama-io.h"
++#include "llama-kv-cache.h"
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+@@ -3077,6 +3078,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // wait for the computation to finish (automatically done when obtaining the model output)
+     //synchronize();
+ 
++    // patch 0020: a prompt chunk's K/V stores go to storage now, not during the writing that follows
++    if (n_tokens_all > 32 && llama_kv_file_sync_enabled()) {
++        synchronize();
++        llama_kv_file_sync_all();
++    }
++
+     return 0;
+ }
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 16fa1df..fd54abf 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3329,6 +3329,24 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor
+     ggml_backend_sched_set_tensor_backend(sched, rows_clp, backend_cpu);
+     ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
+ 
++    // patch 0020: count / load the listed rows' file pages that left the page cache before the gather touches them
++    if (llama_kv_file_prefetch_mode() > 0) {
++        ggml_tensor * k2d = ggml_view_2d(ctx0, k, k->ne[0]*k->ne[1], k->ne[2], row_k, 0);
++        ggml_tensor * v2d = v_in_k ? k2d : ggml_view_2d(ctx0, v, v->ne[0]*v->ne[1], v->ne[2], row_v, 0);
++        rows_i32 = ggml_map_custom3_inplace(ctx0, rows_i32, k2d, v2d,
++                [](ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c, int ith, int nth, void * ud) {
++                    GGML_UNUSED(dst); GGML_UNUSED(nth); GGML_UNUSED(ud);
++                    if (ith != 0) {
++                        return;
++                    }
++                    llama_kv_file_prefetch_rows(b, a);
++                    if (c != b) {
++                        llama_kv_file_prefetch_rows(c, a);
++                    }
++                }, 1, nullptr);
++        ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
++    }
++
+     auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+         ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+         GGML_ASSERT(r->nb[1] == t->nb[1]);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ecd14c6..894845e 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -20,6 +20,113 @@
+ #include <unistd.h>
+ #endif
+ 
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <vector>
++
++// the K/V files of this process (patch 0020)
++static std::mutex                   g_kv_files_mutex;
++static std::vector<std::pair<void *, size_t>> g_kv_files;
++static std::atomic<uint64_t> g_kv_pf_calls{0}, g_kv_pf_pages{0}, g_kv_pf_missing{0}, g_kv_pf_ranges{0};
++static std::atomic<uint64_t> g_kv_sync_n{0}, g_kv_sync_us{0};
++
++static int kv_file_env(const char * name) {
++    const char * e = getenv(name);
++    return e ? atoi(e) : 0;
++}
++
++bool llama_kv_file_sync_enabled() {
++    static const bool on = kv_file_env("LLAMA_KV_FILE_SYNC") > 0;
++    return on;
++}
++
++int llama_kv_file_prefetch_mode() {
++    static const int mode = kv_file_env("LLAMA_KV_FILE_PREFETCH");
++    return mode;
++}
++
++void llama_kv_file_sync_all() {
++#if defined(__linux__) || defined(__APPLE__)
++    std::lock_guard<std::mutex> lock(g_kv_files_mutex);
++    for (const auto & [addr, size] : g_kv_files) {
++        const auto t0 = std::chrono::steady_clock::now();
++        msync(addr, size, MS_SYNC);
++        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
++        g_kv_sync_n++;
++        g_kv_sync_us += us;
++        LLAMA_LOG_DEBUG("%s: K/V file synced in %.1f ms\n", __func__, us/1000.0);
++    }
++#endif
++}
++
++void llama_kv_file_prefetch_rows(const ggml_tensor * t, const ggml_tensor * rows) {
++#if defined(__linux__) || defined(__APPLE__)
++    const int mode = llama_kv_file_prefetch_mode();
++    if (mode <= 0 || t->data == nullptr || rows->type != GGML_TYPE_I32) {
++        return;
++    }
++    const size_t    page  = 4096;
++    const size_t    row   = t->nb[1];
++    const int64_t   nrows = t->ne[1];
++    const uintptr_t beg   = (uintptr_t) t->data;
++    const uintptr_t a0    = beg & ~(uintptr_t) (page - 1);
++    const size_t    np    = (beg + row*nrows - a0 + page - 1)/page;
++
++    thread_local std::vector<unsigned char> res, need;
++    res.resize(np);
++    if (mincore((void *) a0, np*page, res.data()) != 0) {
++        return;
++    }
++    need.assign(np, 0);
++
++    const int32_t * r = (const int32_t *) rows->data;
++    const int64_t   n = ggml_nelements(rows);
++    uint64_t pages = 0, missing = 0;
++    for (int64_t i = 0; i < n; ++i) {
++        const int64_t c = r[i];
++        if (c < 0 || c >= nrows) {
++            continue;
++        }
++        const size_t p0 = (beg + c*row - a0)/page;
++        const size_t p1 = (beg + (c + 1)*row - 1 - a0)/page;
++        for (size_t p = p0; p <= p1; ++p) {
++            if (need[p]) {
++                continue;
++            }
++            need[p] = (res[p] & 1) ? 1 : 2;
++            pages++;
++            missing += need[p] == 2;
++        }
++    }
++
++    uint64_t ranges = 0;
++    if (mode >= 2 && missing > 0) {
++        for (size_t p = 0; p < np; ) {
++            if (need[p] != 2) {
++                p++;
++                continue;
++            }
++            size_t q = p + 1;
++            while (q < np && need[q] == 2) {
++                q++;
++            }
++            madvise((void *) (a0 + p*page), (q - p)*page, MADV_WILLNEED);
++            ranges++;
++            p = q;
++        }
++    }
++
++    g_kv_pf_calls++;
++    g_kv_pf_pages   += pages;
++    g_kv_pf_missing += missing;
++    g_kv_pf_ranges  += ranges;
++#else
++    GGML_UNUSED(t);
++    GGML_UNUSED(rows);
++#endif
++}
++
+ static bool ggml_is_power_of_2(int n) {
+     return (n & (n - 1)) == 0;
+ }
+@@ -341,6 +448,10 @@ llama_kv_cache::llama_kv_cache(
+             throw std::runtime_error("kv_offload_dir: mmap failed");
+         }
+         kv_file->size = size;
++        {
++            std::lock_guard<std::mutex> lock(g_kv_files_mutex);
++            g_kv_files.emplace_back(kv_file->addr, size);
++        }
+ 
+         // decode reads few rows per layer: no readahead
+         madvise(kv_file->addr, size, MADV_RANDOM);
+@@ -561,6 +672,17 @@ bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
+ llama_kv_cache::kv_file_map::~kv_file_map() {
+ #if defined(__linux__) || defined(__APPLE__)
+     if (addr) {
++        std::lock_guard<std::mutex> lock(g_kv_files_mutex);
++        g_kv_files.erase(std::remove(g_kv_files.begin(), g_kv_files.end(), std::make_pair(addr, size)), g_kv_files.end());
++        if (g_kv_pf_calls > 0) {
++            LLAMA_LOG_INFO("%s: K/V file prefetch: %llu gathers, %.1f pages a gather, %.2f of them not in memory (%.1f ranges asked for)\n",
++                    __func__, (unsigned long long) g_kv_pf_calls.load(), (double) g_kv_pf_pages/g_kv_pf_calls,
++                    (double) g_kv_pf_missing/g_kv_pf_calls, (double) g_kv_pf_ranges/g_kv_pf_calls);
++        }
++        if (g_kv_sync_n > 0) {
++            LLAMA_LOG_INFO("%s: K/V file sync: %llu times, %.1f ms in all\n", __func__,
++                    (unsigned long long) g_kv_sync_n.load(), g_kv_sync_us/1000.0);
++        }
+         munmap(addr, size);
+     }
+     if (fd >= 0) {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 07cd83e..8a40e54 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -532,3 +532,14 @@ private:
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
+ };
++
++// The K/V file's pages (--kv-offload-dir; patch 0020).
++// LLAMA_KV_FILE_SYNC=1: after a decode of more than 32 tokens (a prompt chunk), write the file's dirty pages to storage and wait,
++// so the writeback doesn't compete with decode's expert reads and decode's stores don't wait on pages under writeback.
++// LLAMA_KV_FILE_PREFETCH=1: before each decode gather, count the listed rows' pages that left the page cache (mincore);
++// =2: also ask for them all at once (MADV_WILLNEED), so they load in parallel instead of one fault at a time.
++bool llama_kv_file_sync_enabled();
++void llama_kv_file_sync_all();
++int  llama_kv_file_prefetch_mode();
++// t: a 2-D view of a file-backed K or V (one cell a row), rows: I32 cell indices
++void llama_kv_file_prefetch_rows(const ggml_tensor * t, const ggml_tensor * rows);
