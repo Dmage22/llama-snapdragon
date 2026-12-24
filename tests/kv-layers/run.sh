@@ -17,6 +17,7 @@ say() { echo "$(date '+%m-%d %H:%M:%S') $*" | tee -a "$O/status.txt"; }
 die() { say "FAILED: $*"; exit 1; }
 if ! mkdir "$O/lock" 2>/dev/null; then echo "already running, or a run was killed: remove $O/lock if not"; exit 1; fi
 trap 'rmdir "$O/lock" 2>/dev/null' EXIT
+[ -f "$O/status.txt" ] && mv "$O/status.txt" "$O/status-$(date +%m%d-%H%M%S).txt"
 say "START"
 
 # 1. what it needs
@@ -48,6 +49,10 @@ if [ ! -f "$O/built.ok" ]; then
   args=()
   while IFS= read -r l; do args+=("-D$l"); done < <(tr -d '\r' < "$C" | grep -E '^(GGML|LLAMA)_[A-Z0-9_]+:(BOOL|STRING)=.|^BUILD_SHARED_LIBS:BOOL=' | grep -v -E '^LLAMA_BUILD_(TESTS|UI|WEBUI)|COMMIT|BUILD_NUMBER|_VERSION')
   for k in CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_MAKE_PROGRAM; do v=$(val $k); [ -n "$v" ] && args+=("-D$k=$v"); done
+  for k in CMAKE_C_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS; do v=$(val $k); [ -n "$v" ] && args+=("-D$k=$v"); done
+  # cpp-httplib needs CreateFile2 (Windows 8 or later), and nothing in the source tree says which Windows
+  xf=$(val CMAKE_CXX_FLAGS); case $xf in *_WIN32_WINNT*) ;; *) xf="$xf -D_WIN32_WINNT=0x0A00";; esac; args+=("-DCMAKE_CXX_FLAGS=$xf")
+  say "C++ flags: $xf"
   "$CM" -S "$(cygpath -m "$SRC" 2>/dev/null || echo "$SRC")" -B "$(cygpath -m "$B" 2>/dev/null || echo "$B")" -G "$(val CMAKE_GENERATOR)" "${args[@]}" \
     -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF >> "$O/build.log" 2>&1 || die "configure (build.log)"
   say "building"
