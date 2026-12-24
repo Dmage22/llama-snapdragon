@@ -1,0 +1,99 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ecd14c6..9cbdb79 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -20,6 +20,41 @@
+ #include <unistd.h>
+ #endif
+ 
++// TEST ONLY: LLAMA_KV_LAYER_TYPES=<first>-<last>:<K type>/<V type>[,...], e.g. "3-19:q4_0/q4_0,23-39:q8_0/q4_0".
++// The main cache's K/V types for those layers; the others keep -ctk/-ctv. Not the indexer's cache. A malformed value throws.
++static void kv_layer_types_env(int32_t il, ggml_type & type_k, ggml_type & type_v) {
++    const char * env = getenv("LLAMA_KV_LAYER_TYPES");
++    if (!env || !*env) {
++        return;
++    }
++    auto type_of = [](const std::string & name) {
++        for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL }) {
++            if (name == ggml_type_name(t)) {
++                return t;
++            }
++        }
++        throw std::runtime_error("LLAMA_KV_LAYER_TYPES: unknown type " + name);
++    };
++    std::string rest = env;
++    while (!rest.empty()) {
++        const size_t      comma = rest.find(',');
++        const std::string one   = rest.substr(0, comma);
++        rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
++
++        int first = -1, last = -1, n = 0;
++        const size_t slash = one.find('/');
++        if (sscanf(one.c_str(), "%d-%d:%n", &first, &last, &n) != 2 || n == 0 || slash == std::string::npos || (int) slash < n) {
++            throw std::runtime_error("LLAMA_KV_LAYER_TYPES: cannot read " + one);
++        }
++        const ggml_type tk = type_of(one.substr(n, slash - n));
++        const ggml_type tv = type_of(one.substr(slash + 1));
++        if (il >= first && il <= last) {
++            type_k = tk;
++            type_v = tv;
++        }
++    }
++}
++
+ static bool ggml_is_power_of_2(int n) {
+     return (n & (n - 1)) == 0;
+ }
+@@ -260,8 +295,17 @@ llama_kv_cache::llama_kv_cache(
+         const bool has_k = true;
+         const bool has_v = !is_mla;
+ 
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        ggml_type type_k_il = type_k;
++        ggml_type type_v_il = type_v;
++        if (!is_indexer && name_tag[0] == '\0') {
++            kv_layer_types_env(il, type_k_il, type_v_il);
++            if (getenv("LLAMA_KV_LAYER_TYPES")) {
++                LLAMA_LOG_WARN("%s: KVLAYER %2d K %s V %s\n", __func__, (int) il, ggml_type_name(type_k_il), ggml_type_name(type_v_il));
++            }
++        }
++
++        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k_il, n_embd_k_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v_il, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+ 
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index b4ff3e7..b93be7d 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -169,7 +169,12 @@ static void process_logits(std::ostream& out, int n_vocab, const float * logits,
+     for (auto & w : workers) {
+         w.join();
+     }
+-    out.write((const char *)log_probs.data(), size_t(n_token)*nv*sizeof(uint16_t));
++    // in pieces: one write of several GB crawls with MinGW's streams (as on the PC's kv-nvfp4 branch, 612cf16e5)
++    for (size_t off = 0, all = size_t(n_token)*nv*sizeof(uint16_t); off < all; ) {
++        const size_t n = std::min(all - off, size_t(64) << 20);
++        out.write((const char *)log_probs.data() + off, n);
++        off += n;
++    }
+ }
+ 
+ struct kl_divergence_result {
+@@ -1843,7 +1848,13 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+         // Read log probs for each sequence in the batch
+         for (int seq = 0; seq < n_seq_batch; seq++) {
+-            if (in.read((char *)log_probs_uint16.data(), log_probs_uint16.size()*sizeof(uint16_t)).fail()) {
++            bool read_ok = true;
++            for (size_t off = 0, all = log_probs_uint16.size()*sizeof(uint16_t); off < all && read_ok; ) { // in pieces, as written
++                const size_t n = std::min(all - off, size_t(64) << 20);
++                read_ok = !in.read((char *)log_probs_uint16.data() + off, n).fail();
++                off += n;
++            }
++            if (!read_ok) {
+                 LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i + seq);
+                 return;
+             }
